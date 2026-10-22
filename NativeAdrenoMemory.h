@@ -13,6 +13,7 @@ struct NativeAdrenoSystemPages {IOBufferMemoryDescriptor *descriptor=nullptr;siz
     uint64_t made=0,wired=0;NativeAdrenoPoolGrant *grant=nullptr;
     bool held() const {return descriptor || grant;}};
 class IOMemoryDescriptor;
+class IOMemoryMap;
 struct NativeAdrenoPhysicalSpan {uint64_t offset,physical,bytes;};
 struct NativeAdrenoCpuState {
     uint64_t tcr,ttbr0,ttbr1,sctlr;
@@ -58,6 +59,7 @@ class NativeAdrenoMemory final {
      * the SMMU tables and non-cacheable CPU mappings name. No CPU cache holds a line of them, so nothing is ever maintained. */
     NativeAdrenoPoolGrant *grant_=nullptr;
     IOMemoryDescriptor *imported_=nullptr;
+    IOMemoryMap *map_=nullptr;
     bool read_only_=false;
     /* An import whose every page the pmap holds non-cacheable (iPadOS 27's display surfaces are write-combined): nothing to maintain. */
     bool owner_uncached_=false;
@@ -70,6 +72,10 @@ class NativeAdrenoMemory final {
     bool prepared_=false,quarantined_=false,write_combined_=false,system_=false,borrowed_=false,owned_=false;
     bool import_noted_=false;   /* an import counted in native_adreno_import_memory until release() */
     bool synchronized_=false;   /* declareSynchronized(): its writers keep the device's view current themselves */
+    /* asteroids: a user BO cut from the board's reserved pool (allocatePooled), its chunk and offset there. */
+    bool pooled_=false;
+    unsigned pool_chunk_=0;
+    size_t pool_offset_=0;
     IOReturn takeSegments(IOBufferMemoryDescriptor *,size_t bytes,uint64_t limit,bool contiguous);
     IOReturn takeRuns(const NativeAdrenoPoolGrant *,size_t bytes,uint64_t limit);
     IOReturn maintainImported(size_t offset,size_t bytes,NativeAdrenoCacheOperation);
@@ -106,6 +112,16 @@ public:
     static IOReturn prepareSystem(size_t bytes,bool write_combined,struct NativeAdrenoSystemPages *out,unsigned output_bits=0,
         bool coherent=false);
     static void discardSystem(struct NativeAdrenoSystemPages *);
+    /* A user BO cut from the pool (reservePool): one contiguous span, its CPU mapping the chunk's, the chunk's attribute (write-combined
+     * once writeCombinePool ran, which must match write_combined). kIOReturnNoSpace when no such chunk has room: the caller takes the
+     * memory from the system instead. */
+    IOReturn allocatePooled(size_t bytes,unsigned output_bits,size_t byte_budget,bool write_combined);
+    /* Board only, at bring-up while memory still has long contiguous runs: one more chunk of `bytes` below 2^output_bits (at most 8). */
+    static IOReturn reservePool(unsigned output_bits,size_t bytes);
+    /* Every chunk write-combined once, for good, and every later one as it is reserved; when user BOs are write-combined. */
+    static IOReturn writeCombinePool();
+    static size_t poolBytes();
+    bool pooled() const {return pooled_;}
     /* Memory pressure: the system could not give a user BO its memory (allocateSystem failed); cleared by the next one that succeeds.
      * Clients read it in Query and give their cached BOs back. */
     static bool memoryPressure();
@@ -119,6 +135,12 @@ public:
      * forgets it. The process address spaces' page tables come from such blocks, reserved cacheable at bring-up. */
     IOReturn borrow(void *mapping,uint64_t physical,size_t bytes);
     bool imported() const {return imported_!=nullptr;}
+    /* Adopts bytes at an existing physical address (the board's reserved GMU pool) instead of
+     * asking the VM: IODeviceMemory::withRange wraps the range and prepare() wires it, exactly the
+     * hand-off upstream sheng's GpuPowerProbe does over NativeAdrenoGmuContextPayloads. The pool is
+     * reserved from the kernel allocator (UEFI memory map / ADT reserved-memory), so the pages are
+     * here for good and never alias VM allocations. One contiguous span; the CPU mapping is kept. */
+    IOReturn adopt(uint64_t physical,size_t bytes,unsigned output_bits,size_t byte_budget);
     /* Memory from allocateSystem: the VM owns its pages' attribute, and its client views map the descriptor. */
     bool system() const {return system_;}
     /* The grant of a system BO made of pool pages; null for any other memory. A client view of it describes the grant's runs and
@@ -150,14 +172,14 @@ public:
     bool needsAcquireDeviceWrites() const
     {return backed() && prepared_ && !quarantined_ && !grant_ && !(imported_ && owner_uncached_) && (!write_combined_ || imported_);}
     /* Whether reassertWriteCombined has pages to look at. */
-    bool reassertable() const {return write_combined_ && span_count_ && !system_;}
+    bool reassertable() const {return write_combined_ && span_count_ && !system_ && !pooled_;}
     /* NativeAdrenoReassertWriteCombined over this object's pages; nothing for an object that is not write-combined, nor for system memory:
      * XNU set the pages of BOs whose views mapped their physical pages back to the default attribute as it tore a device-pager view down
      * (int-160: 123847 pages; untagged-2319cf3e5: 685208 pages, 3.8 s of submissions), while a view of a VM object maps it with the
      * object's own attribute. The submissions' line audit still covers every object. */
     IOReturn reassertWriteCombined(uint32_t *reset) const
     {return reassertable()?NativeAdrenoReassertWriteCombined(spans_,span_count_,reset):kIOReturnSuccess;}
-    bool backed() const {return descriptor_ || grant_ || imported_ || borrowed_;}
+    bool backed() const {return descriptor_ || grant_ || imported_ || borrowed_ || pooled_;}
     /* Refuses device references/quarantine; only clears ownership after real
      * descriptor complete() succeeds. No automatic reset or resource recycling. */
     IOReturn release();

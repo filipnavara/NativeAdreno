@@ -2,6 +2,9 @@
 #include "NativeAdrenoGmuContext.h"
 #include "ArmSmmu4KMmio.h"
 #include <IOKit/IOLib.h>
+#if __has_include("ShengGmuSource.h")
+#include "ShengGmuSource.h"
+#endif
 
 static void readBack(const ArmSmmu4KIo *io,const ArmSmmu4KProgramResult *program,unsigned bank,
     unsigned slot,NativeAdrenoGmuContextReport *r)
@@ -36,7 +39,17 @@ IOReturn NativeAdrenoGmuContext::bringUp(const ArmSmmu4KIo *io,unsigned bank,uns
         if(report->output_bits>40)report->output_bits=40;
         if(!report->output_bits)status=kIOReturnUnsupported;
     }
-    if(!status)status=gmu_.allocate(NativeAdrenoGmuDefaultSizes(),report->output_bits);
+    if(!status) {
+        /* Prefer the board's reserved GMU pool (withRange over existing physical pages, the upstream
+         * sheng hand-off) and only fall back to the VM when the board publishes no pool. Table pages come on demand (2df9f1c). */
+#if defined(SHENG_GMU_POOL_BASE) && defined(SHENG_GMU_POOL_BYTES)
+        status=gmu_.adopt(SHENG_GMU_POOL_BASE,SHENG_GMU_POOL_BYTES,
+            NativeAdrenoGmuDefaultSizes(),report->output_bits);
+#else
+        status=kIOReturnNotFound;
+#endif
+        if(status)status=gmu_.allocate(NativeAdrenoGmuDefaultSizes(),report->output_bits);
+    }
     if(!status) {
         step(Prepare);
         /* The GMU's own space is 0..2 GiB (a6xx_gmu_memory_probe: msm_gem_vm_create(drm, mmu, "gmu", 0x0, 0x80000000, true)), a 32-bit input. */
