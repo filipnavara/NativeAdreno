@@ -3,6 +3,9 @@
 #include "AdrenoPM4.h"
 #include "NativeAdrenoPreempt.h"
 #include <IOKit/IOLib.h>
+/* Called with each fence right after its submission is committed, when a board sets it (asteroids GpuPowerProbe times the GPU's work
+ * per submission from it and the fence interrupt). Null otherwise. */
+extern "C" {void (*volatile native_adreno_ring_hook)(uint32_t fence);}
 
 /* Values are taken from the pinned Linux source, not guessed:
  * drivers/gpu/drm/msm/registers/adreno/a6xx.xml (register offsets), and
@@ -16,7 +19,6 @@ enum : uint32_t {
     RingRptrAddress = 0x0804, /* 64-bit CP_RB_RPTR_ADDR */
     RingRptr = 0x0806,
     RingWptr = 0x0807,
-    RingScratch = 0x0885,     /* CP_SCRATCH(2) for A6XX..A7XX */
     RingFenceOpcode = 0x46,   /* CP_EVENT_WRITE7 on A7XX */
     RingFenceEvent = 0x31,    /* CACHE_CLEAN */
     RingFenceEnable = 1u << 27,
@@ -52,11 +54,10 @@ enum : uint32_t {
     RingResetAll = 0xf,
     RingLrzFlushInvalidate = 0x26,
     RingCacheInvalidate = 0x31,
-    RingPerfctrSramInit = 0x050e,
-    RingPerfctrSramInitStatus = 0x050f,
     RingWaitRegMem = 0x3c,
     RingWaitWriteEq = 3,
-    RingResetWords = 26,
+    RingResetWords = 26,      /* gen7; gen8 adds RingSliceSramWords for RBBM_SLICE_PERFCTR_SRAM_INIT_CMD */
+    RingSliceSramWords = 2,
     /* a6xx_set_pagetable()'s table switch inside the context entry, after the SRAM init write: CP_SMMU_TABLE_UPDATE (0x53; TTBR0 low,
      * TTBR0 high with the ASID in bits 16..31, CONTEXTIDR 0, CONTEXTBANK 0: the GPU's bank is 0, as arm-smmu-qcom assigns it so the CP can
      * switch tables), then CP_THREAD_CONTROL SYNC_THREADS|BR so BV cannot run ahead while BR switches. The CACHE_INVALIDATE that follows
@@ -71,7 +72,6 @@ enum : uint32_t {
     RingSetAmble = 0x55,
     RingRegRmw = 0x21,
     RingRegToMem = 0x3e,      /* CP_REG_TO_MEM */
-    RingAlwaysOnCounter = 0x0980,   /* CP_ALWAYS_ON_COUNTER, 64 bit */
     RingStampWords = 4,
     RingStampOffset = 512,    /* the timeline slots in the fence page: 64 of 16 bytes */
     RingFenceWords = 7,       /* kernel bring-up submissions: TYPE4 scratch + TYPE7 event */
@@ -105,6 +105,16 @@ extern "C" {volatile uint32_t native_adreno_table_switches[8];}
 IOReturn NativeAdrenoRing::poison()
 {
     poisoned_=true;return kIOReturnIOError;
+}
+IOReturn NativeAdrenoRing::setRegisters(const NativeAdrenoRegisters *regs)
+{
+    if(attached_ || poisoned_)return kIOReturnBusy;
+    if(!regs)return kIOReturnBadArgument;
+    regs_=regs;return kIOReturnSuccess;
+}
+uint32_t NativeAdrenoRing::resetWords() const
+{
+    return RingResetWords+(regs_->perfctr_slice_sram_init?RingSliceSramWords:0);
 }
 /* WPTR as a fenced register write: the GMU drops a write to CP_RB_WPTR that arrives while the GPU domain is not ready and flags it in
  * its AHB fence status; the write is then given again, at most 200 times. i491: a fence stalled on almost every submission until the
@@ -161,8 +171,30 @@ IOReturn NativeAdrenoRing::stallState(uint32_t *out)
         0x0210,0x0211,0x0212,0x0213,0x0201,0x0821,0x0825,0x0824,RingRptr,RingWptr,
         0x0928,0x0929,0x092a,0x092b,0x092c,0x092d,0x0a66,0x0a6d,0x0a70,0x0a74,0x0a71,0x0a72};
     if(!out)return kIOReturnBadArgument;
-    for(uint32_t i=0;i<NativeAdrenoRingStallWords;++i)
-        if(io_.read32(io_.cookie,regs[i],&out[i]))return poison();
+    if(!regs_->aperture) {
+        for(uint32_t i=0;i<NativeAdrenoRingStallWords;++i)
+            if(io_.read32(io_.cookie,regs[i],&out[i]))return poison();
+        return kIOReturnSuccess;
+    }
+    /* asteroids gen8: the A7XX offsets name other registers here, and the IB registers are per pipe behind CP_APERTURE_CNTL_HOST
+     * (a6xx.xml A8XX: CP_IB1_BASE 0x900, CP_IB1_REM_SIZE 0x902, CP_IB2_BASE 0x904, CP_IB2_REM_SIZE 0x906). The same slots as gen7:
+     * [0] RBBM_STATUS, [1] RBBM_STATUS1, [2] CP_INTERRUPT_STATUS_GLOBAL, [3] BR CP_INTERRUPT_STATUS_PIPE, [4] RBBM_INT_0_STATUS,
+     * [5] BR CP_HW_FAULT_STATUS_PIPE, [6] BV CP_HW_FAULT_STATUS_PIPE, [7] BR CP_PROTECT_STATUS_PIPE, [8] RPTR, [9] WPTR, [10..15] BR IB1
+     * base lo/hi, IB1 rem, IB2 base lo/hi, IB2 rem, [16] CP_RB_RPTR_BV, [17] BV IB1 base lo, [18] BV IB1 rem, [19] BV IB2 rem,
+     * [20..21] BV IB2 base lo/hi. The aperture is put back to 0 as the IRQ handler leaves it. */
+    struct Read {uint32_t pipe,reg;};
+    static const Read gen8[NativeAdrenoRingStallWords]={
+        {0,0x0012},{0,0x0013},{0,0x08b5},{1,0x08b7},{0,0x006a},{1,0x08b3},{2,0x08b3},{1,0x084f},{0,RingRptr},{0,RingWptr},
+        {1,0x0900},{1,0x0901},{1,0x0902},{1,0x0904},{1,0x0905},{1,0x0906},{0,0x080a},{2,0x0900},{2,0x0902},{2,0x0906},{2,0x0904},{2,0x0905}};
+    uint32_t pipe=0;
+    for(uint32_t i=0;i<NativeAdrenoRingStallWords;++i) {
+        if(gen8[i].pipe!=pipe) {
+            pipe=gen8[i].pipe;
+            if(io_.write32(io_.cookie,regs_->aperture,pipe<<regs_->aperture_pipe_shift))return poison();
+        }
+        if(io_.read32(io_.cookie,gen8[i].reg,&out[i]))return poison();
+    }
+    if(pipe && io_.write32(io_.cookie,regs_->aperture,0))return poison();
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoRing::kick()
@@ -193,10 +225,11 @@ static size_t packet(uint32_t *words,size_t at,uint32_t opcode,const uint32_t *p
     return at+1+count;
 }
 /* CP_REG_TO_MEM of the always-on counter into the timeline slot of this fence (second: the end half). */
-static size_t stamp(uint32_t *words,size_t at,uint64_t fence_iova,uint32_t seqno,bool end)
+/* The counter is the generation's (regs->cp_always_on_counter): gen7 0x0980; gen8 0x08e7, where 0x0980 is another register. */
+static size_t stamp(uint32_t *words,size_t at,uint32_t counter,uint64_t fence_iova,uint32_t seqno,bool end)
 {
     const uint64_t to=fence_iova+RingStampOffset+(uint64_t)(seqno&63)*16+(end?8:0);
-    const uint32_t payload[3]={RingAlwaysOnCounter|(2u<<18)|(1u<<30),(uint32_t)to,(uint32_t)(to>>32)};
+    const uint32_t payload[3]={counter|(2u<<18)|(1u<<30),(uint32_t)to,(uint32_t)(to>>32)};
     return packet(words,at,RingRegToMem,payload,3);
 }
 /* Thread selection and IFPC disable before the user buffers, as a7xx_submit() does; the first submission after
@@ -206,10 +239,10 @@ static size_t stamp(uint32_t *words,size_t at,uint64_t fence_iova,uint32_t seqno
 IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,bool table,uint32_t *end,uint32_t number)
 {
     const uint32_t mask=(uint32_t)(ring_bytes_/4-1);
-    uint32_t words[RingPrologueWords+RingResetWords+RingTableWords+RingTableSnapshotWords+RingStampWords+RingPseudoWords]={0};
+    uint32_t words[RingPrologueWords+RingResetWords+RingSliceSramWords+RingTableWords+RingTableSnapshotWords+RingStampWords+RingPseudoWords]={0};
     const uint32_t br=RingSyncThreads|RingThreadBr,syncBoth=RingSyncThreads|RingThreadBoth,both=RingThreadBoth,marker=0x101;
     if(table && !reset)return poison();
-    const uint32_t count=RingPrologueWords+(reset?RingResetWords:0)+(table?RingTableWords+(preempt_?RingTableSnapshotWords:0):0)+(stamps_?RingStampWords:0)+(preempt_?RingPseudoWords:0);
+    const uint32_t count=RingPrologueWords+(reset?resetWords():0)+(table?RingTableWords+(preempt_?RingTableSnapshotWords:0):0)+(stamps_?RingStampWords:0)+(preempt_?RingPseudoWords:0);
     size_t n=packet(words,0,RingThreadControl,&br,1);
     if(reset) {
         const uint64_t at4=fence_iova_+4;
@@ -221,7 +254,12 @@ IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,bool table,uint32
         if(n)n=packet(words,n,RingThreadControl,&syncBoth,1);
         if(n)n=packet(words,n,RingFenceOpcode,&lrz,1);
         if(n)n=packet(words,n,RingThreadControl,&br,1);
-        if(n && AdrenoPM4Type4(RingPerfctrSramInit,1,&words[n])==AdrenoPM4Success) {words[n+1]=1;n+=2;} else n=0;
+        if(n && AdrenoPM4Type4(regs_->perfctr_sram_init,1,&words[n])==AdrenoPM4Success) {words[n+1]=1;n+=2;} else n=0;
+        /* a6xx_set_pagetable on A8XX: the slice SRAM is cleared right after the global one. */
+        if(n && regs_->perfctr_slice_sram_init) {
+            if(AdrenoPM4Type4(regs_->perfctr_slice_sram_init,1,&words[n])==AdrenoPM4Success) {words[n+1]=1;n+=2;} else n=0;
+        }
+        /* The table switch follows the SRAM init writes, as in a6xx_set_pagetable. */
         if(table) {
             const uint32_t update[4]={(uint32_t)table_,(uint32_t)(table_>>32),0,0};
             if(n)n=packet(words,n,RingSmmuTableUpdate,update,4);
@@ -233,14 +271,14 @@ IOReturn NativeAdrenoRing::emitPrologue(uint32_t at,bool reset,bool table,uint32
             if(n)n=packet(words,n,RingThreadControl,&br,1);
         }
         if(n)n=packet(words,n,RingFenceOpcode,&invalidate,1);
-        const uint32_t sram[6]={RingWaitWriteEq,RingPerfctrSramInitStatus,0,1,1,0};
+        const uint32_t sram[6]={RingWaitWriteEq,regs_->perfctr_sram_init_status,0,1,1,0};
         if(n)n=packet(words,n,RingWaitRegMem,sram,6);
     }
     const uint32_t flush=RingCacheFlush7,invalidate7=RingCacheInvalidate7;
     if(n)n=packet(words,n,RingFenceOpcode,&flush,1);
     if(n)n=packet(words,n,RingFenceOpcode,&invalidate7,1);
     if(n)n=packet(words,n,RingWaitForIdle,nullptr,0);
-    if(n && stamps_)n=stamp(words,n,fence_iova_,number,false);
+    if(n && stamps_)n=stamp(words,n,regs_->cp_always_on_counter,fence_iova_,number,false);
     if(n && preempt_) {
         const uint32_t pseudo[12]={RingPseudoSmmuInfo,0,0,RingPseudoNonSecureSave,(uint32_t)record_iova_,(uint32_t)(record_iova_>>32),
             RingPseudoNonPrivSave,0,0,RingPseudoCounter,0,0};
@@ -260,7 +298,7 @@ IOReturn NativeAdrenoRing::emitFence(uint32_t at,uint32_t seqno,uint32_t *end)
 {
     const uint32_t mask=(uint32_t)(ring_bytes_/4-1);
     uint32_t words[RingFenceWords]={0};
-    if(AdrenoPM4Type4(RingScratch,1,&words[0])!=AdrenoPM4Success ||
+    if(AdrenoPM4Type4(regs_->ring_scratch,1,&words[0])!=AdrenoPM4Success ||
         AdrenoPM4Type7(RingFenceOpcode,4,&words[2])!=AdrenoPM4Success)return poison();
     words[1]=seqno;
     words[3]=RingFenceEvent|RingFenceEnable|RingFenceIrq;
@@ -270,8 +308,8 @@ IOReturn NativeAdrenoRing::emitFence(uint32_t at,uint32_t seqno,uint32_t *end)
     for(uint32_t i=0;i<RingFenceWords;++i)ring_[(at+i)&mask]=words[i];
     *end=(at+RingFenceWords)&mask;return kIOReturnSuccess;
 }
-/* The fence of a framed submission: CP_SCRATCH(2), the BV thread's timestamp, a BR wait for it (so BR cannot report the
- * submission while BV still works on it), then the ring timestamp with an interrupt, both threads and IFPC back on. */
+/* The fence of a framed submission: the fence scratch (CP_SCRATCH(2), gen8 CP_SCRATCH_GLOBAL(2)), the BV thread's
+ * timestamp, a BR wait for it (so BR cannot report the submission while BV still works on it), then the ring timestamp with an interrupt, both threads and IFPC back on. */
 IOReturn NativeAdrenoRing::emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end)
 {
     return emitFramedFence(at,seqno,end,preempt_);
@@ -281,7 +319,7 @@ IOReturn NativeAdrenoRing::emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *
     const uint32_t mask=(uint32_t)(ring_bytes_/4-1);
     uint32_t words[RingFramedFenceWords+RingStampWords+RingYieldWords]={0};
     const uint32_t total=RingFramedFenceWords+(stamps_?RingStampWords:0)+(yield?RingYieldWords:0);
-    if(AdrenoPM4Type4(RingScratch,1,&words[0])!=AdrenoPM4Success)return poison();
+    if(AdrenoPM4Type4(regs_->ring_scratch,1,&words[0])!=AdrenoPM4Success)return poison();
     words[1]=seqno;
     /* The timestamp goes to +4 (msm_rbmemptrs.fence), where wait() reads it; +0 is the CP's RPTR shadow. */
     const uint64_t at4=fence_iova_+4,bv=fence_iova_+RingBvFenceOffset;
@@ -291,7 +329,7 @@ IOReturn NativeAdrenoRing::emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *
     const uint32_t bvWait[4]={0,(uint32_t)bv,(uint32_t)(bv>>32),seqno};
     const uint32_t fence[4]={RingFenceEvent|RingFenceEnable|RingFenceIrq,(uint32_t)at4,(uint32_t)(at4>>32),seqno};
     size_t n=packet(words,2,RingThreadControl,&br,1);
-    if(n && stamps_)n=stamp(words,n,fence_iova_,seqno,true);
+    if(n && stamps_)n=stamp(words,n,regs_->cp_always_on_counter,fence_iova_,seqno,true);
     if(n)n=packet(words,n,RingFenceOpcode,&depth,1);
     if(n)n=packet(words,n,RingFenceOpcode,&color,1);
     if(n)n=packet(words,n,RingThreadControl,&bvThread,1);
@@ -364,8 +402,8 @@ IOReturn NativeAdrenoRing::setPreempt(uint64_t record,uint64_t smmu_info,uint64_
 void NativeAdrenoRing::initPreemptPage()
 {
     uint32_t words[RingPostambleWords]={};
-    const uint32_t init[3]={RingPerfctrSramInit,0,1};
-    const uint32_t wait[6]={RingWaitWriteEq,RingPerfctrSramInitStatus,0,1,1,0};
+    const uint32_t init[3]={regs_->perfctr_sram_init,0,1};   /* the generation's registers (gen8 differs) */
+    const uint32_t wait[6]={RingWaitWriteEq,regs_->perfctr_sram_init_status,0,1,1,0};
     size_t n=packet(words,0,RingRegRmw,init,3);
     n=packet(words,n,RingWaitRegMem,wait,6);
     for(size_t i=0;i<n;++i)fence_[RingPostambleOffset/4+i]=words[i];
@@ -440,7 +478,7 @@ IOReturn NativeAdrenoRing::program()
     const uint32_t base_lo=(uint32_t)ring_iova_,base_hi=(uint32_t)(ring_iova_>>32);
     const uint32_t rptr_lo=(uint32_t)fence_iova_,rptr_hi=(uint32_t)(fence_iova_>>32);
     const uint32_t writes[]={RingBase,base_lo,RingBase+1,base_hi,RingControl,control,
-        RingRptrAddress,rptr_lo,RingRptrAddress+1,rptr_hi,RingWptr,0,RingScratch,0};
+        RingRptrAddress,rptr_lo,RingRptrAddress+1,rptr_hi,RingWptr,0,regs_->ring_scratch,0};
     for(size_t i=0;i<sizeof(writes)/sizeof(writes[0]);i+=2)
         if(io_.write32(io_.cookie,writes[i],writes[i+1]))return poison();
     uint32_t rptr=0;IOReturn status=readRptr(&rptr);
@@ -611,7 +649,7 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
     const uint32_t size_words=(uint32_t)(ring_bytes_/4),mask=size_words-1;
     const bool reset=framed && reset_pending_,table=reset && table_pending_;
     /* A plain (kernel) submission cannot carry the switch: a pending table waits for the next framed one. */
-    const uint32_t extra=framed?RingPrologueWords+(reset?RingResetWords:0)+(table?RingTableWords+(preempt_?RingTableSnapshotWords:0):0)+RingFramedFenceWords+
+    const uint32_t extra=framed?RingPrologueWords+(reset?resetWords():0)+(table?RingTableWords+(preempt_?RingTableSnapshotWords:0):0)+RingFramedFenceWords+
         (stamps_?2*RingStampWords:0)+(preempt_?RingPseudoWords+RingYieldWords:0):RingFenceWords;
     if(word_count>size_words-extra-8)return kIOReturnNoResources;
     uint32_t rptr=0;IOReturn status=readRptr(&rptr);
@@ -647,6 +685,7 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
     if(give_wptr) {if(writeWptr(end))return kIOReturnIOError;}
     else restore_wptr_=true;
     next_=end;seqno_=number;*fence=number;++submissions_;
+    if(native_adreno_ring_hook)native_adreno_ring_hook(number);
     if(reset)reset_pending_=false;
     if(table) {table_pending_=false;native_adreno_table_switches[0]=native_adreno_table_switches[0]+1;}
     return kIOReturnSuccess;

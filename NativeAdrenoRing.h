@@ -4,8 +4,9 @@
 #include <IOKit/IOTypes.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "NativeAdrenoRegisters.h"
 
-/* A7XX command processor ring and timestamp fence, not a scheduler.
+/* A7XX/A8XX command processor ring and timestamp fence, not a scheduler.
  * Register indices are dword offsets; the platform adds the MMIO base and
  * multiplies by four. Caller must already own an exclusive, powered GPU with
  * SQE microcode loaded (CP_SQE_INSTR_BASE), global reset released and all
@@ -51,6 +52,7 @@ enum : uint32_t {NativeAdrenoRingStallWords = 22};   /* NativeAdrenoRing::stallS
 class NativeAdrenoRing final {
     NativeAdrenoRingIo io_{};
     NativeAdrenoRingCache cache_{};
+    const NativeAdrenoRegisters *regs_=NativeAdrenoRegisterTable::gen7();
     volatile uint32_t *ring_=nullptr,*fence_=nullptr;
     size_t ring_bytes_=0,fence_bytes_=0;
     uint64_t ring_iova_=0,fence_iova_=0;
@@ -79,6 +81,7 @@ class NativeAdrenoRing final {
     IOReturn poison();
     IOReturn writeWptr(uint32_t value);
     IOReturn readRptr(uint32_t *);
+    uint32_t resetWords() const;
     IOReturn emitPrologue(uint32_t at,bool reset,bool table,uint32_t *end,uint32_t number);
     IOReturn emitFence(uint32_t at,uint32_t seqno,uint32_t *end);
     IOReturn emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end);
@@ -91,6 +94,9 @@ public:
     ~NativeAdrenoRing()=default;
     NativeAdrenoRing(const NativeAdrenoRing &)=delete;
     NativeAdrenoRing &operator=(const NativeAdrenoRing &)=delete;
+    /* Before attach(); the default is gen7. Gen8 moves the fence scratch and the SRAM-init registers and adds the
+     * slice SRAM init to the context entry; the PM4 framing is the same (a8xx uses a7xx_submit). */
+    IOReturn setRegisters(const NativeAdrenoRegisters *);
     /* ring_bytes is a power of two in [8KiB,1MiB]; ring_iova must be aligned
      * to ring_bytes. fence_bytes >=64 and fence_iova 8-aligned. The fence page
      * layout is: +0 CP read-pointer shadow, +4 completed timestamp, +8 spare.
@@ -208,7 +214,8 @@ public:
     /* Reads the CP's state for a fence that stopped advancing into out[NativeAdrenoRingStallWords]: RBBM_STATUS..STATUS3,
      * RBBM_INT_0_STATUS, CP_HW_FAULT, CP_STATUS_1, CP_PROTECT_STATUS, CP_RB_RPTR, CP_RB_WPTR, CP_IB1_BASE (lo, hi),
      * CP_IB1_REM_SIZE, CP_IB2_BASE (lo, hi), CP_IB2_REM_SIZE, CP_BV_RB_RPTR, CP_BV_IB1_BASE lo, CP_BV_IB1_REM_SIZE,
-     * CP_BV_IB2_REM_SIZE. Never writes a register; a failed read is poison. */
+     * CP_BV_IB2_REM_SIZE. Gen7 never writes a register; gen8 reads the IB registers per pipe through CP_APERTURE_CNTL_HOST (the
+     * slots are listed in stallState). A failed read is poison. */
     IOReturn stallState(uint32_t *out);
     /* Writes CP_RB_WPTR again with the value already published: for a CP that went idle with work in the ring (a lost write pointer
      * notification); harmless when the CP already saw it. */
