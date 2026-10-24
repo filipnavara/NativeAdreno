@@ -6,7 +6,8 @@
 /* The GPU's own SMMU context, built like the GMU's (NativeAdrenoGmuContext): a native4K lower-region (TTBR0) table
  * for a 0..2^ias GPU space (ias: the bank's input size from ID2.UBS, NativeAdrenoSmmuInputBits), its pages taken on demand, one context bank, the GPU's two streams routed to it, then the kernel buffers the
  * command processor needs at fixed GPU addresses below the A740 GMEM window (UCHE_GMEM_RANGE_MIN 16 MiB):
- *   sqe      the SQE microcode (a740_sqe.fw without its first dword, as adreno_fw_create_bo copies it), R+X
+ *   sqe      the SQE microcode without its first dword, as adreno_fw_create_bo copies it, R+X; 128 KiB holds both
+ *            a740_sqe.fw and the A810's gen80300_sqe.fw (85,844 bytes)
  *   ring     ring buffer 0, 32 KiB, aligned to its size, R+W
  *   memptrs  msm_rbmemptrs layout: +0 rptr, +4 fence, +8 bv_rptr, +12 bv_fence, R+W
  *   pwrup    the a7xx power-up register list (cpu_gpu_lock header + pairs), R+W
@@ -26,8 +27,12 @@ enum : uint64_t {
      * the GMEM window; the window ends at 2^ias (adreno_private_vm_size: BIT(ias) - ADRENO_VM_START). */
     GpuClientVaStart=0x100000000
 };
+/* A second stream ID of GpuNoStream routes only the first: the 3a's hypervisor refuses an SMR for any GPU stream but
+ * SID 0 (SID 1 and the secure SID 2 abort), as pandora's A840 also runs on SID 0 alone. Its slot is then unused. */
+enum : uint16_t {GpuNoStream=0xffff};
 enum : size_t {
-    GpuSqeBytes=0x13000, GpuRingBytes=0x8000, GpuPageBytes=0x1000,
+    /* asteroids: 128 KiB holds the A810's gen80300_sqe.fw as well as a740_sqe.fw. */
+    GpuSqeBytes=0x20000, GpuRingBytes=0x8000, GpuPageBytes=0x1000,
     /* PREEMPT_RECORD_SIZE(adreno_gpu) = info->preempt_record_size, 4192 KiB where the catalog has none (a6xx_gpu.h); the CP stores
      * its save area in it, so the size is the firmware's, not ours. */
     GpuPreemptRecordBytes=4192*1024,
@@ -67,7 +72,7 @@ public:
     NativeAdrenoGpuContext()=default;
     NativeAdrenoGpuContext(const NativeAdrenoGpuContext &)=delete;
     NativeAdrenoGpuContext &operator=(const NativeAdrenoGpuContext &)=delete;
-    /* The report is the GMU context's: route counts cover both streams. */
+    /* The report is the GMU context's: route counts cover the routed streams (one when sids[1] is GpuNoStream). */
     IOReturn bringUp(const ArmSmmu4KIo *io,unsigned bank,unsigned asid,const unsigned slots[2],
         const uint16_t sids[2],void (*progress)(uint32_t step),NativeAdrenoGmuContextReport *report);
     bool ready() const {return ready_;}
