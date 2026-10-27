@@ -12,6 +12,23 @@ extern "C" {int (*native_adreno_dram_read32)(uint64_t,uint32_t *);int (*native_a
  * coherent mappings at map, unmap, submission and completion. */
 extern "C" {volatile uint32_t native_adreno_io_coherent;volatile uint32_t native_adreno_coherent_skips[4];}
 static bool coherentMapping(unsigned writeback) {return writeback && native_adreno_io_coherent;}
+/* GPU-written imports (render targets) are mapped non-coherent (the GPU stopped inside its end-of-pass clean writing them through
+ * write-back mappings), and the CPU never touches their pixels while the GPU owns them: they were cleaned when mapped and need no
+ * maintenance per submission, which cost about 60 ms per frame. */
+static bool importedUntouched(const NativeAdrenoMemory *memory) {return memory->imported() && native_adreno_io_coherent;}
+/* asteroids test switch (the board sets it from sheng-gpu-import-skip, default 0): imports are not cleaned before each submission even
+ * without IO coherence. Their clean at map time stands; GPU writes are still made visible to the CPU at completion (acquireImported).
+ * A surface the CPU draws into after it was mapped can then reach the GPU stale. On the 3a, coherence is off and the per-submission
+ * clean of every import cost about 100 MiB and 4.2 ms per submission (T40e2). */
+extern "C" {volatile uint32_t native_adreno_import_skip;}
+/* asteroids import policy (default 1; the board sets 0 from sheng-gpu-import-policy=0): without IO coherence, imports the GPU may write
+ * (render targets) get no per-submission maintenance in either direction, as importedUntouched gives them with coherence: they were
+ * cleaned and invalidated when mapped and the CPU does not touch their pixels while the GPU owns them. Imports the GPU only reads
+ * (content the CPU draws: layer backing stores, images) are still cleaned before every submission, since nothing snoops the CPU's
+ * caches here. On the 3a the per-submission maintenance of every import cost 14-15 s per three minutes of use (T40e2, T40f-skip). */
+extern "C" {volatile uint32_t native_adreno_import_policy=1;}
+static bool gpuWrittenImport(const NativeAdrenoMemory *memory,unsigned permissions)
+{return native_adreno_import_policy && memory->imported() && (permissions&ArmSmmu4KWrite);}
 extern "C" {volatile uint64_t native_adreno_maint_kind[8][3];volatile uint64_t native_adreno_maint_walk[8];
     volatile uint32_t native_adreno_sync_skips[2];volatile uint32_t native_adreno_sync_audit[6];volatile uint32_t native_adreno_maint_all=~0u;volatile uint32_t native_adreno_maint_scoped=~0u;volatile uint32_t native_adreno_impw_seed_skip=~0u;volatile uint64_t native_adreno_obs3_stats[2][26]{};}
 extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);
@@ -486,6 +503,7 @@ IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t 
         native_adreno_vm_kind_us[kind][1]=native_adreno_vm_kind_us[kind][1]+clock.elapsed();
         native_adreno_vm_kind_us[kind][2]=native_adreno_vm_kind_us[kind][2]+spans;
     }
+    record->owner=owner_;
     record->handle=next_handle_++;*handle=record->handle;index_.insert(record->handle,(uint32_t)(record-mappings_));
     result_.complete=true;return kIOReturnSuccess;
 }
@@ -579,12 +597,16 @@ IOReturn NativeAdrenoVm::invalidateTlb()
 /* The mode the mappings were classified in: IO coherence, the two trusts and gpu-maint-all decide which mappings a pass has work for. */
 uint32_t NativeAdrenoVm::mode() const
 {
-    return (native_adreno_io_coherent?1u:0u)|(distrust_write_combined_?2u:0u)|(native_adreno_sync_audit[4]?4u:0u)|(maintainAll()?8u:0u);
+    return (native_adreno_io_coherent?1u:0u)|(distrust_write_combined_?2u:0u)|(native_adreno_sync_audit[4]?4u:0u)|(maintainAll()?8u:0u)|
+        (native_adreno_import_skip?16u:0u)|(native_adreno_import_policy?32u:0u);
 }
 void NativeAdrenoVm::enlist(Mapping *m)
 {
     const NativeAdrenoMemory *memory=m->memory;
-    const bool coherent=coherentMapping(m->writeback);
+    /* asteroids: the import switches above leave imports out of the passes as coherence would (gpu-import-skip: every import before a
+     * submission; gpu-import-policy: the imports the GPU writes, in both directions). */
+    const bool coherent=coherentMapping(m->writeback) || importedUntouched(memory) || gpuWrittenImport(memory,m->permissions) ||
+        (native_adreno_import_skip && memory->imported());
     const bool written=memory->imported() && (m->permissions&ArmSmmu4KWrite);
     unsigned work=0;
     /* As publishMapped, acquireImported and reassertWriteCombined decide for one mapping. */
