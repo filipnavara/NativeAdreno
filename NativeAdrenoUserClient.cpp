@@ -270,13 +270,16 @@ IOReturn NativeAdrenoUserClient::allocBoInner(const NativeAdrenoAbiBoAlloc *requ
      * int-147 kept them cacheable under IO coherence and mapped the GPU side write-back: the first Turnip IB executed zeros and the GPU hung
      * (the kernel's cacheable alias read zeros past the first line too). A coherent own BO needs a client that asks for a write-back view. */
     const bool write_combined=systemWriteCombined();
-    IOReturn status;
-    if(request->contiguous) {
-        /* Only a caller that needs one physical run gets the kernel's contiguous allocation (XNU scans physical memory for it). */
-        status=entry->memory.allocate((size_t)request->bytes,output_bits_,true,(size_t)request->bytes);
-        if(!status && write_combined)status=entry->memory.makeWriteCombined();
+    /* asteroids: the board's reserved pool first: one span per BO and no attribute change; the system when it has no room. */
+    IOReturn status=entry->memory.allocatePooled((size_t)request->bytes,output_bits_,(size_t)request->bytes,write_combined);
+    if(status==kIOReturnNoSpace) {
+        if(request->contiguous) {
+            /* Only a caller that needs one physical run gets the kernel's contiguous allocation (XNU scans physical memory for it). */
+            status=entry->memory.allocate((size_t)request->bytes,output_bits_,true,(size_t)request->bytes);
+            if(!status && write_combined)status=entry->memory.makeWriteCombined();
+        }
+        else status=entry->memory.allocateSystem((size_t)request->bytes,output_bits_,(size_t)request->bytes,write_combined,offered_pages_,ownedCoherent());
     }
-    else status=entry->memory.allocateSystem((size_t)request->bytes,output_bits_,(size_t)request->bytes,write_combined,offered_pages_,ownedCoherent());
     if(status) {
         /* A failed allocation can leave quarantine behind; never reuse it. */
         clear(*entry);
@@ -369,8 +372,10 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
             return kIOReturnBadArgument;
     }
     const bool coherent=(entry->memory.imported() && native_adreno_io_coherent && !(permissions&2u)) || (!entry->memory.imported() && ownedCoherent());
+    vm_->setOwner(context_);
     const IOReturn status=vm_->map(&entry->memory,0,request->iova,permissions,
         coherent?1u:request->writeback,coherent?3u:request->shareability,&handle);
+    vm_->setOwner(0);
     if(status)return status;
     if(entry->memory.imported())submit_->trackImportedSurfaceMap(&entry->memory);
     entry->mapped=handle;entry->iova=request->iova;entry->mapped_state=true;
@@ -415,6 +420,10 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
     clear(*entry);
     return kIOReturnSuccess;
 }
+/* asteroids: the submit's reserved word carries the client's own count of what the submission asks of the GPU (the asteroids Turnip
+ * patch turnip-asteroids-stats.patch: passes, system-memory passes, blits, draws / 4, render-area megapixels), kept by fence for the
+ * board, which adds the submission's GPU time to it. Zero from any other client. */
+extern "C" {volatile uint32_t native_adreno_submit_stats[256];}
 /* The GPU priority this process's next submission takes: its queues' foreground value while it renders visible UI (a GPU role above
  * utility, or an unmanaged task), their background value for the denied, background and utility roles. A process that never told us keeps the daemon's default (no ring choice). */
 /* Which processes told the driver what (the newest 32): pid, foreground priority, background priority, the GPU role then, the time (ms of
@@ -471,8 +480,8 @@ IOReturn NativeAdrenoUserClient::submitManifest(const NativeAdrenoAbiSubmitManif
     if(!open_)return kIOReturnNotReady;
     const bool has_cpu_tags=(request->manifest_flags & NativeAdrenoManifestFlagHasCpuTags)!=0;
     const uint32_t max_entries=has_cpu_tags?NativeAdrenoAbiMaxManifestAccesses:NativeAdrenoAbiMaxManifestLegacyAccesses;
+    /* base.reserved is the asteroids Turnip's per-submission counts, as in submit(): not checked here either. */
     if(request->access_count>max_entries ||
-       request->base.reserved ||
        (request->manifest_flags & ~NativeAdrenoManifestFlagKnownMask))
         return kIOReturnBadArgument;
     NativeAdrenoSubmitManifest &snap=submit_manifest_snapshot_;
@@ -518,9 +527,10 @@ IOReturn NativeAdrenoUserClient::submitInner(const NativeAdrenoAbiSubmit *reques
 {
     if(!request || !reply)return kIOReturnBadArgument;reply->fence=0;
     if(!open_)return kIOReturnNotReady;
-    if(!request->buffer_count || request->buffer_count>NativeAdrenoAbiMaxBuffers ||
-        request->reserved)return nativeAdrenoSubmitRejected(kIOReturnBadArgument,NativeAdrenoSubmitRequest,
-            UINT32_MAX,0,0,request->buffer_count,0,0,request->reserved);
+    /* reserved is the asteroids Turnip's per-submission counts (above), not checked: the merge of sheng's queue growth (da3ff41) had
+     * refused a nonzero word, which would have refused every submission of this board's Turnip. */
+    if(!request->buffer_count || request->buffer_count>NativeAdrenoAbiMaxBuffers)return nativeAdrenoSubmitRejected(kIOReturnBadArgument,
+        NativeAdrenoSubmitRequest,UINT32_MAX,0,0,request->buffer_count,0,0,request->reserved);
     if(request->queue>=queue_capacity_ || !queues_[request->queue].active)
         return nativeAdrenoSubmitRejected(kIOReturnBadArgument,NativeAdrenoSubmitQueue,
             UINT32_MAX,0,0,request->buffer_count,0,queue_capacity_,request->queue);
@@ -547,14 +557,17 @@ IOReturn NativeAdrenoUserClient::submitInner(const NativeAdrenoAbiSubmit *reques
     uint32_t fence=0;
     used_=true;
     ring_->useContext(context_);
+    vm_->setOwner(context_);
     submit_->nextOwner(proc_selfpid());
     submit_->nextIsCompositor(stats_slot_==0);
     submit_->nextPriority(submitPriority());
     submit_->nextRole(task_get_gpu_role(current_task()));
     const IOReturn status=submit_->submit(vm_,buffers,request->buffer_count,
         queue_base_+request->queue,&fence,clock,manifest);
+    vm_->setOwner(0);
     if(status)return nativeAdrenoSubmitRejected(status,NativeAdrenoSubmitBackend,
         UINT32_MAX,0,0,request->buffer_count,0,0,queue_base_+request->queue);
+    native_adreno_submit_stats[fence&255]=request->reserved;
     reply->fence=fence;
     return kIOReturnSuccess;
 }
@@ -880,10 +893,42 @@ IOReturn NativeAdrenoUserClient::closeQueue(const NativeAdrenoAbiQueue *request)
     queue={};
     return kIOReturnSuccess;
 }
+/* asteroids: GPU time per kind of work, from the asteroids Turnip patch (turnip-asteroids-timing.patch): a SetMetadata call tagged
+ * 'TIME' in reserved, with no object, carries [0..5] microseconds and [6..11] counts of GMEM passes, system-memory passes, blits,
+ * copies, resolves and image clears, [12] command buffers, [13] brackets that never ran, [14] dropped; added up here for the board. */
+extern "C" {volatile uint32_t native_adreno_optime[15];}
+/* T59: the client's GMEM pass stages (SetMetadata tagged TILE, 16 words; Turnip turnip-asteroids-timing.patch), added up like TIME. */
+extern "C" {volatile uint32_t native_adreno_tiletime[16];}
+/* T60: the client's passes by size with the autotune's draws and samples passed (SetMetadata tagged FRAG, 16 words). */
+extern "C" {volatile uint32_t native_adreno_fragstats[16];}
 IOReturn NativeAdrenoUserClient::setMetadata(const NativeAdrenoAbiMetadata *request)
 {
     if(!request)return kIOReturnBadArgument;
     if(!open_)return kIOReturnNotReady;
+    if(request->reserved==0x54494d45u) {
+        uint32_t words[15]={};
+        memcpy(words,request->text,request->bytes<sizeof(words)?request->bytes:sizeof(words));
+        for(unsigned i=0;i<15;++i)native_adreno_optime[i]=native_adreno_optime[i]+words[i];
+        return kIOReturnSuccess;
+    }
+    if(request->reserved==0x46524147u) {
+        uint32_t words[16]={};
+        memcpy(words,request->text,request->bytes<sizeof(words)?request->bytes:sizeof(words));
+        for(unsigned i=0;i<16;++i) {
+            if(i==15)native_adreno_fragstats[i]=words[i]>native_adreno_fragstats[i]?words[i]:native_adreno_fragstats[i];   /* most draws: a maximum */
+            else native_adreno_fragstats[i]=native_adreno_fragstats[i]+words[i];
+        }
+        return kIOReturnSuccess;
+    }
+    if(request->reserved==0x54494c45u) {
+        uint32_t words[16]={};
+        memcpy(words,request->text,request->bytes<sizeof(words)?request->bytes:sizeof(words));
+        for(unsigned i=0;i<16;++i) {
+            if(i==14)native_adreno_tiletime[i]=words[i]>native_adreno_tiletime[i]?words[i]:native_adreno_tiletime[i];   /* most tiles: a maximum */
+            else native_adreno_tiletime[i]=native_adreno_tiletime[i]+words[i];
+        }
+        return kIOReturnSuccess;
+    }
     if(request->reserved || request->bytes>NativeAdrenoAbiMetadataBytes)return kIOReturnBadArgument;
     Entry *entry=find(request->handle);
     if(!entry || entry->unreleasable)return kIOReturnBadArgument;
