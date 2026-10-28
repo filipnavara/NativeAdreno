@@ -57,7 +57,7 @@ class NativeAdrenoRing final {
     size_t ring_bytes_=0,fence_bytes_=0;
     uint64_t ring_iova_=0,fence_iova_=0;
     uint32_t next_=0,rptr_shadow_=0,seqno_=0,completed_=0,submissions_=0;
-    bool attached_=false,poisoned_=false,reset_pending_=false;
+    bool attached_=false,poisoned_=false,reset_pending_=false,end_flush_=false;
     uint32_t context_=0;
     /* The GPU page table the CP runs (TTBR0 with its ASID in bits 63:48) and whether the next framed prologue must switch to it. */
     uint64_t table_=0;
@@ -158,6 +158,11 @@ public:
     IOReturn submitFramed(const uint32_t *words,size_t word_count,uint32_t fence,uint32_t *issued);
     /* The next framed submission starts with the A7XX context entry of a6xx_set_pagetable() (BR/BV counters, on-chip
      * timestamps and resource table cleared between thread syncs); a new user client requests it, as Linux does per context. */
+    /* Every framed submission ends with CACHE_FLUSH7 and a wait for idle before its timestamps, so what it drew is in memory when its
+     * fence reports it. The prologue's flush otherwise writes it out only when the next submission starts: the GPU's own readers saw it
+     * (they go through those caches), a display fetching the surface itself did not (asteroids T42-T43: zero copy showed the wallpaper
+     * without the app's layer on top while the GPU copy never did). Off by default; sheng-gpu-endflush=1 in NativeAdrenoService. */
+    void setEndFlush(bool on) {end_flush_=on;}
     void requestContextReset() {reset_pending_=true;}
     /* Turns the timeline stamps on or off for the framed submissions after this call; off by default. */
     void setTimeline(bool on) {stamps_=on;}
