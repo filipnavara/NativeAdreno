@@ -43,8 +43,7 @@ IOReturn NativeAdrenoGmuAllocator::adopt(uint64_t base,size_t bytes,const Native
     unsigned address_bits)
 {
     if(ready_ || icache_.bytes())return kIOReturnBusy;
-    const uint64_t requested[]={sizes.icache,sizes.dummy,sizes.debug,sizes.log,
-        sizes.hfi,sizes.tables};
+    const uint64_t requested[]={sizes.icache,sizes.dummy,sizes.debug,sizes.log,sizes.hfi};
     for(uint64_t value:requested)
         if(!value || (value&(PageBytes-1)) || value>uint64_t(SIZE_MAX))
             return kIOReturnBadArgument;
@@ -61,8 +60,8 @@ IOReturn NativeAdrenoGmuAllocator::adopt(uint64_t base,size_t bytes,const Native
         {&dummy_,sizes.dummy,&layout_.dummy_iova,GmuUncachedBase},
         {&debug_,sizes.debug,&layout_.debug_iova,GmuDebugIova},
         {&log_,sizes.log,&layout_.log_iova,GmuUncachedBase+sizes.dummy},
-        {&hfi_,sizes.hfi,&layout_.hfi_iova,GmuUncachedBase+sizes.dummy+sizes.log},
-        {&tables_,sizes.tables,&layout_.tables_iova,0}};
+        {&hfi_,sizes.hfi,&layout_.hfi_iova,GmuUncachedBase+sizes.dummy+sizes.log}};
+    /* The table pages are no longer part of the pool: they come from the system one at a time (NativeAdrenoTablePages, 2df9f1c). */
     uint64_t used=0;
     for(const Selection &selection:selections)used+=selection.bytes;
     if(used>bytes)return kIOReturnNoResources;
@@ -77,7 +76,6 @@ IOReturn NativeAdrenoGmuAllocator::adopt(uint64_t base,size_t bytes,const Native
         *selection.iova=selection.at;
         at+=selection.bytes;
     }
-    layout_.tables_bytes=static_cast<size_t>(sizes.tables);
     layout_.end_iova=GmuDebugIova+sizes.debug;
     ready_=true;
     return kIOReturnSuccess;

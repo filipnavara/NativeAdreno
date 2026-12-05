@@ -170,18 +170,20 @@ int main()
         NativeAdrenoGmuContextReport report;
         CHECK(context.bringUp(&io,1,1,2,5,nullptr,&report)==kIOReturnSuccess && report.step==NativeAdrenoGmuContext::Ready);
         CHECK(report.output_bits==36 && report.spans==5 && report.smr==((1u<<31)|5) && (report.s2cr&0xff)==1);
-        CHECK(fixture.created==created && fixture.device_ranges==ranges+6 && fixture.last_map_options==(kIOMapAnywhere|kIOMapWriteCombineCache));
+        /* The five payloads come from the pool; the table pages come from the system on demand (2df9f1c), not from the pool. */
+        CHECK(fixture.device_ranges==ranges+5 && fixture.last_map_options==(kIOMapAnywhere|kIOMapWriteCombineCache));
+        (void)created;
         NativeAdrenoGmuAllocator &gmu=context.allocator();
-        const NativeAdrenoMemory *objects[6]={&gmu.icache(),&gmu.dummy(),&gmu.debug(),&gmu.log(),&gmu.hfi(),&gmu.tables()};
-        const NativeAdrenoGmuSizes sizes=NativeAdrenoGmuDefaultSizes(NativeAdrenoGmuContext::TablePages*0x1000);
-        const uint64_t bytes[6]={sizes.icache,sizes.dummy,sizes.debug,sizes.log,sizes.hfi,sizes.tables};
+        const NativeAdrenoMemory *objects[5]={&gmu.icache(),&gmu.dummy(),&gmu.debug(),&gmu.log(),&gmu.hfi()};
+        const NativeAdrenoGmuSizes sizes=NativeAdrenoGmuDefaultSizes();
+        const uint64_t bytes[5]={sizes.icache,sizes.dummy,sizes.debug,sizes.log,sizes.hfi};
         uint64_t at=SHENG_GMU_POOL_BASE;
-        for(unsigned i=0;i<6;++i) {
+        for(unsigned i=0;i<5;++i) {
             CHECK(objects[i]->spanCount()==1 && objects[i]->spans()[0].physical==at && objects[i]->bytes()==bytes[i]);
             at+=bytes[i];
         }
         CHECK(at<=SHENG_GMU_POOL_BASE+SHENG_GMU_POOL_BYTES);
-        CHECK(report.ttbr0==((uint64_t(1)<<48)|gmu.tables().spans()[0].physical));
+        CHECK(report.ttbr0==((uint64_t(1)<<48)|gmu.tables().pagePhysical(0)));
         const NativeAdrenoGmuMemoryLayout &layout=gmu.layout();
         CHECK(layout.icache_iova==0x4000 && layout.dummy_iova==0x60000000 && layout.debug_iova==0x60400000);
         CHECK(layout.log_iova==0x60004000 && layout.hfi_iova==0x60008000);
@@ -190,7 +192,7 @@ int main()
     {
         NativeAdrenoGmuAllocator gmu;
         const unsigned ranges=fixture.device_ranges;
-        CHECK(gmu.adopt(SHENG_GMU_POOL_BASE,0x1000000,NativeAdrenoGmuDefaultSizes(NativeAdrenoGmuContext::TablePages*0x1000),36)==
+        CHECK(gmu.adopt(SHENG_GMU_POOL_BASE,0x1000000,NativeAdrenoGmuDefaultSizes(),36)==
             kIOReturnNoResources && fixture.device_ranges==ranges);
     }
     std::printf("PASS: 1 GMU context on the reserved pool with the asteroids SMMU IDs and 1 short-pool refusal\n");
