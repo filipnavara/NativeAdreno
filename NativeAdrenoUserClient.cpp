@@ -937,6 +937,19 @@ IOReturn NativeAdrenoUserClient::setMetadata(const NativeAdrenoAbiMetadata *requ
         native_adreno_perf[NativeAdrenoPerfCsAt]=n+1;
         return kIOReturnSuccess;
     }
+    if(request->reserved==0x454d4954u || request->reserved==0x4754494cu) {
+        /* EMIT / GTIL: NativeMetal's emitter and GMEM tile counters, added to the process's row (NativeAdrenoSubmit.h) */
+        if(!native_adreno_perf)return kIOReturnSuccess;
+        uint32_t words[16]={};
+        memcpy(words,request->text,request->bytes<sizeof(words)?request->bytes:sizeof(words));
+        const uint32_t pid=(uint32_t)proc_selfpid();
+        volatile uint32_t *procs=native_adreno_perf+NativeAdrenoPerfProcsAt,*row=procs+(NativeAdrenoPerfProcs-1)*NativeAdrenoPerfProcWords;
+        for(unsigned r=0;r<NativeAdrenoPerfProcs-1;++r)
+            if(procs[r*NativeAdrenoPerfProcWords]==pid) {row=procs+r*NativeAdrenoPerfProcWords;break;}
+        const unsigned base=request->reserved==0x454d4954u?22u:38u;
+        for(unsigned i=0;i<16;++i)row[base+i]=row[base+i]+words[i];
+        return kIOReturnSuccess;
+    }
     if(request->reserved==0x50415353u) {
         uint32_t words[16]={};
         memcpy(words,request->text,request->bytes<sizeof(words)?request->bytes:sizeof(words));

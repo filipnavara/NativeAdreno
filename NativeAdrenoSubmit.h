@@ -85,12 +85,14 @@ struct NativeAdrenoSubmitStats {
  * submit object unusable; only an independent reset may reclaim them. */
 /* native_adreno_perf (NativeAdrenoSubmit.cpp): PASS totals, the long-job capture count, the capture (IB1 up to 1024 dwords, the first
  * IB2 up to 256), then GPU time per process (NativeAdrenoPerfProcs rows: pid, 5 words of its name, then jobs, their us, jobs over 8 ms,
- * over 16 ms and the longest us; the last row, pid 0, holds every process without a row of its own), then the compute kernels that
+ * over 16 ms and the longest us, then from word 22 the 16 NativeMetal emitter counters it sent (SetMetadata EMIT) and from word
+ * 38 its 16 GMEM tile counters (SetMetadata GTIL); the last row,
+ * pid 0, holds every process without a row of its own), then the compute kernels that
  * dispatched 1024-thread groups (NativeMetal SetMetadata CSFN): a count, then NativeAdrenoPerfCs rows of the pid and the 16 words sent;
  * last the long job's compute shader: SP_CS_BASE lo/hi, SP_CS_INSTR_SIZE, words read, then its words (up to NativeAdrenoPerfShaderMax). */
 enum : uint32_t {NativeAdrenoPerfLongIbAt=33,NativeAdrenoPerfIb1Max=1024,NativeAdrenoPerfIb2Max=256,
     NativeAdrenoPerfLongIb=5+NativeAdrenoPerfIb1Max+2+NativeAdrenoPerfIb2Max,
-    NativeAdrenoPerfProcsAt=NativeAdrenoPerfLongIbAt+NativeAdrenoPerfLongIb,NativeAdrenoPerfProcs=8,NativeAdrenoPerfProcWords=22,
+    NativeAdrenoPerfProcsAt=NativeAdrenoPerfLongIbAt+NativeAdrenoPerfLongIb,NativeAdrenoPerfProcs=8,NativeAdrenoPerfProcWords=54,
     NativeAdrenoPerfCsAt=NativeAdrenoPerfProcsAt+NativeAdrenoPerfProcs*NativeAdrenoPerfProcWords,NativeAdrenoPerfCs=8,NativeAdrenoPerfCsWords=17,
     NativeAdrenoPerfShaderAt=NativeAdrenoPerfCsAt+1+NativeAdrenoPerfCs*NativeAdrenoPerfCsWords,NativeAdrenoPerfShaderMax=1024,
     NativeAdrenoPerfWords=NativeAdrenoPerfShaderAt+4+NativeAdrenoPerfShaderMax};
