@@ -58,6 +58,10 @@ extern "C" {volatile uint32_t native_adreno_stall[2+NativeAdrenoRingStallWords];
  * no clock), [9] us the snapshot's fence had been pending. A waited fence on a ring the CP does not run, with the other ring busy or
  * idle, is a job waiting for the switch, not a CP that stopped. */
 extern "C" {volatile uint32_t native_adreno_stall_ring[10];}
+/* Kept out of __DATA (full on iOS 27): native_adreno_perf points at NativeAdrenoPerfWords words allocated at attach, [0..31] the PASS
+ * totals (NativeAdrenoUserClient.cpp), [32] the long-job captures so far, then the capture (captureLongJob) and the totals per process
+ * (NativeAdrenoSubmit.h has the layout). */
+extern "C" {volatile uint32_t *native_adreno_perf;}
 extern "C" {volatile uint32_t native_adreno_switch_timeout[2][30];volatile uint32_t native_adreno_switch_timeouts;volatile uint32_t native_adreno_preempt_nudges;}
 /* 16 words of the IB at start, from 12 dwords before the dword the thread has reached (size minus what remains). */
 static void peekIb(const NativeAdrenoVm *vm,uint64_t start,uint32_t size,uint32_t remaining,volatile uint32_t *slot)
@@ -228,6 +232,16 @@ void NativeAdrenoSubmit::noteJobTime(const Job &job,uint32_t stamped,uint64_t st
     if(us>33000)native_adreno_job_time[4]=native_adreno_job_time[4]+1;
     if(us>100000)native_adreno_job_time[5]=native_adreno_job_time[5]+1;
     if(us>native_adreno_job_time[6])native_adreno_job_time[6]=(uint32_t)(us>UINT32_MAX?UINT32_MAX:us);
+    if(native_adreno_perf) {
+        volatile uint32_t *procs=native_adreno_perf+NativeAdrenoPerfProcsAt,*row=procs+(NativeAdrenoPerfProcs-1)*NativeAdrenoPerfProcWords;
+        for(unsigned r=0;r<NativeAdrenoPerfProcs-1;++r)
+            if(procs[r*NativeAdrenoPerfProcWords]==(uint32_t)job.owner && job.owner) {row=procs+r*NativeAdrenoPerfProcWords;break;}
+        const uint32_t u=(uint32_t)(us>UINT32_MAX?UINT32_MAX:us);
+        row[6]=row[6]+1;row[7]=row[7]+u;
+        if(us>8000)row[8]=row[8]+1;
+        if(us>16000)row[9]=row[9]+1;
+        if(u>row[10])row[10]=u;
+    }
     const uint64_t row[8]={(uint64_t)job.fence|(uint64_t)(job.word_count/4)<<32|(uint64_t)r<<40|(uint64_t)(uint8_t(job.priority+1)&0xff)<<44|
         (uint64_t)source<<52|(uint64_t)(job.replays<15?job.replays:15)<<56,us,job.ib_bytes,
         (uint64_t)(uint32_t)job.owner|(uint64_t)(job.role&0xff)<<32|(uint64_t)(job.level&0xffff)<<40,job.queue,job.submit_us,
@@ -414,6 +428,7 @@ IOReturn NativeAdrenoSubmit::attach(NativeAdrenoVm *vm,NativeAdrenoRing *ring)
         volatile uint64_t (*memory)[8]=(volatile uint64_t (*)[8])IOMallocZero(sizeof(uint64_t)*8*cap);
         if(memory) {native_adreno_tl=memory;native_adreno_tl_cap=cap;}
     }
+    if(!native_adreno_perf)native_adreno_perf=static_cast<volatile uint32_t *>(IOMallocZero(sizeof(uint32_t)*NativeAdrenoPerfWords));
     return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoSubmit::setTableSwitching(unsigned mode,IOReturn (*write)(void *,uint64_t),void *cookie)
@@ -777,6 +792,63 @@ IOReturn NativeAdrenoSubmit::setPreemption(NativeAdrenoRing *high,NativeAdrenoRi
     preempt_on_=true;
     return kIOReturnSuccess;
 }
+/* The command words of the newest job that ran longer than LongJobCaptureUs by the CP's stamps: [0] fence, [1] us, [2] pid, [3] the IB1's
+ * dwords, [4] how many of them follow (up to 256, 0xdeadbeef: not readable), then from [261] the first IB2 the IB1 calls: [261] its dwords,
+ * [262] how many follow (up to 512). Small jobs that take long wait on something, and their words say on what. */
+void NativeAdrenoSubmit::captureLongJob(const NativeAdrenoVm &vm,const Job &job,uint64_t us)
+{
+    if(!native_adreno_perf)return;
+    volatile uint32_t *c=native_adreno_perf+NativeAdrenoPerfLongIbAt;
+    for(size_t i=0;i<NativeAdrenoPerfLongIb;++i)c[i]=0;
+    c[0]=job.fence;c[1]=(uint32_t)(us>UINT32_MAX?UINT32_MAX:us);c[2]=(uint32_t)job.owner;
+    native_adreno_perf[NativeAdrenoPerfLongIbAt-1]=native_adreno_perf[NativeAdrenoPerfLongIbAt-1]+1;
+    /* The job's first IB1 packet in its ring words: CP_INDIRECT_BUFFER, address lo/hi, size in dwords. */
+    size_t at=0;
+    while(at+4<=job.word_count && !indirectBuffer(job.words[at]))++at;
+    if(at+4>job.word_count)return;
+    const uint64_t ib=(uint64_t)job.words[at+1]|(uint64_t)job.words[at+2]<<32;
+    const uint32_t dwords=job.words[at+3]&0xfffffu,n=dwords<NativeAdrenoPerfIb1Max?dwords:NativeAdrenoPerfIb1Max;
+    c[3]=dwords;c[4]=n;
+    volatile uint32_t *w1=c+5,*h2=c+5+NativeAdrenoPerfIb1Max,*w2=h2+2;
+    uint32_t words[16];
+    bool found=false;
+    for(uint32_t i=0;i<n;i+=16) {
+        const uint32_t k=n-i<16?n-i:16;
+        if(vm.peekWordsUncached(ib+4ull*i,words,k))for(uint32_t j=0;j<k;++j)words[j]=0xdeadbeef;
+        for(uint32_t j=0;j<k;++j)w1[i+j]=words[j];
+    }
+    {
+        /* The compute shader it runs: SP_CS_BASE (0xa9b4/5) and SP_CS_INSTR_SIZE (0xa9bc) as register/value pairs in the IB1. */
+        volatile uint32_t *sh=native_adreno_perf+NativeAdrenoPerfShaderAt;
+        for(size_t i=0;i<4+NativeAdrenoPerfShaderMax;++i)sh[i]=0;
+        uint64_t base=0;uint32_t instr=0;
+        for(uint32_t i=0;i+3<n;++i) {
+            if(w1[i]==0xa9b4u && w1[i+2]==0xa9b5u)base=(uint64_t)w1[i+1]|(uint64_t)w1[i+3]<<32;
+            if(w1[i]==0xa9bcu)instr=w1[i+1];
+        }
+        sh[0]=(uint32_t)base;sh[1]=(uint32_t)(base>>32);sh[2]=instr;
+        if(base) {
+            uint32_t read=0;
+            for(;read<NativeAdrenoPerfShaderMax;read+=16) {
+                if(vm.peekWordsUncached(base+4ull*read,words,16))break;
+                for(uint32_t j=0;j<16;++j)sh[4+read+j]=words[j];
+            }
+            sh[3]=read;
+        }
+    }
+    for(uint32_t i=0;i+3<n && !found;++i) {
+        if(!indirectBuffer(w1[i]))continue;
+        found=true;
+        const uint64_t ib2=(uint64_t)w1[i+1]|(uint64_t)w1[i+2]<<32;
+        const uint32_t d2=w1[i+3]&0xfffffu,n2=d2<NativeAdrenoPerfIb2Max?d2:NativeAdrenoPerfIb2Max;
+        h2[0]=d2;h2[1]=n2;
+        for(uint32_t j=0;j<n2;j+=16) {
+            const uint32_t k=n2-j<16?n2-j:16;
+            if(vm.peekWordsUncached(ib2+4ull*j,words,k))for(uint32_t m=0;m<k;++m)words[m]=0xdeadbeef;
+            for(uint32_t m=0;m<k;++m)w2[j+m]=words[m];
+        }
+    }
+}
 IOReturn NativeAdrenoSubmit::release(Job &job,bool acquire_imports)
 {
     IOReturn status=kIOReturnSuccess;
@@ -797,6 +869,7 @@ IOReturn NativeAdrenoSubmit::release(Job &job,bool acquire_imports)
         const uint32_t stamped=r?r->timeline(job.fence,&start,&end):0;
         gpuTraceEvent(GpuTraceRetire,job.owner,job.fence,job.queue,job.ring,job.submit_us,start,end,stamped,job.replays);
         noteJobTime(job,stamped,start,end);
+        if(stamped==31 && end>start && (end-start)*10/192>LongJobCaptureUs && job.word_count>=4)captureLongJob(*vm,job,(end-start)*10/192);
         if(native_adreno_tl_cap) {
             const uint32_t n=native_adreno_tl_count;volatile uint64_t *slot=native_adreno_tl[n&(native_adreno_tl_cap-1)];
             slot[0]=(uint64_t)job.fence|(uint64_t)job.count<<32|(uint64_t)stamped<<58;slot[1]=job.submit_us;

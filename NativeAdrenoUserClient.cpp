@@ -35,6 +35,8 @@ extern "C" volatile uint32_t native_adreno_import_stage;
  * 1 alive, 2 released, 3 free refused. */
 extern "C" {volatile uint64_t native_adreno_import_live[3+8*4];}
 extern "C" int proc_selfpid(void);
+extern "C" void proc_selfname(char *, int);
+extern "C" volatile uint32_t *native_adreno_perf;   /* NativeAdrenoSubmit.cpp (layout in NativeAdrenoSubmit.h) */
 static unsigned gImportNext;
 static void noteImportState(uint64_t handle,uint64_t state)
 {
@@ -559,6 +561,21 @@ IOReturn NativeAdrenoUserClient::submitInner(const NativeAdrenoAbiSubmit *reques
     ring_->useContext(context_);
     vm_->setOwner(context_);
     submit_->nextOwner(proc_selfpid());
+    if(native_adreno_perf) {
+        /* GPU time by process (NativeAdrenoSubmit::noteJobTime adds it up): the first processes to submit get a row with their name. */
+        const uint32_t pid=(uint32_t)proc_selfpid();
+        volatile uint32_t *procs=native_adreno_perf+NativeAdrenoPerfProcsAt;
+        for(unsigned r=0;r<NativeAdrenoPerfProcs-1;++r) {
+            volatile uint32_t *p=procs+r*NativeAdrenoPerfProcWords;
+            if(p[0]==pid)break;
+            if(!p[0]) {
+                char name[20]={};proc_selfname(name,sizeof name);
+                memcpy((void *)(p+1),name,sizeof name);
+                p[0]=pid;
+                break;
+            }
+        }
+    }
     submit_->nextIsCompositor(stats_slot_==0);
     submit_->nextPriority(submitPriority());
     submit_->nextRole(task_get_gpu_role(current_task()));
@@ -901,10 +918,34 @@ extern "C" {volatile uint32_t native_adreno_optime[15];}
 extern "C" {volatile uint32_t native_adreno_tiletime[16];}
 /* T60: the client's passes by size with the autotune's draws and samples passed (SetMetadata tagged FRAG, 16 words). */
 extern "C" {volatile uint32_t native_adreno_fragstats[16];}
+/* asteroids: NativeMetal's GPU time by encoder (SetMetadata tagged PASS, 16 words, about once a second per process), row 0 the render
+ * server, row 1 every other client: [0] command buffers, [1] their us, [2] render passes, [3] their us, [4] passes with a clear, [5] us
+ * until their clears were done, [6] passes of 1 MP or more, [7] their us, [8] passes under 0.1 MP, [9] their us, [10] render area in
+ * 10k pixels, [11] compute encoders, [12] their us, [13] blit encoders, [14] their us, [15] the longest pass (us, a maximum). */
 IOReturn NativeAdrenoUserClient::setMetadata(const NativeAdrenoAbiMetadata *request)
 {
     if(!request)return kIOReturnBadArgument;
     if(!open_)return kIOReturnNotReady;
+    if(request->reserved==0x4353464eu) {   /* CSFN: a compute kernel's first 1024-thread dispatch (NativeAdrenoSubmit.h) */
+        if(!native_adreno_perf)return kIOReturnSuccess;
+        const uint32_t n=native_adreno_perf[NativeAdrenoPerfCsAt];
+        volatile uint32_t *row=native_adreno_perf+NativeAdrenoPerfCsAt+1+(n%NativeAdrenoPerfCs)*NativeAdrenoPerfCsWords;
+        uint32_t words[16]={};
+        memcpy(words,request->text,request->bytes<sizeof(words)?request->bytes:sizeof(words));
+        row[0]=(uint32_t)proc_selfpid();
+        for(unsigned i=0;i<16;++i)row[1+i]=words[i];
+        native_adreno_perf[NativeAdrenoPerfCsAt]=n+1;
+        return kIOReturnSuccess;
+    }
+    if(request->reserved==0x50415353u) {
+        uint32_t words[16]={};
+        memcpy(words,request->text,request->bytes<sizeof(words)?request->bytes:sizeof(words));
+        if(!native_adreno_perf)return kIOReturnSuccess;
+        volatile uint32_t *row=native_adreno_perf+(stats_slot_==0?0:16);
+        for(unsigned i=0;i<15;++i)row[i]=row[i]+words[i];
+        if(words[15]>row[15])row[15]=words[15];
+        return kIOReturnSuccess;
+    }
     if(request->reserved==0x54494d45u) {
         uint32_t words[15]={};
         memcpy(words,request->text,request->bytes<sizeof(words)?request->bytes:sizeof(words));

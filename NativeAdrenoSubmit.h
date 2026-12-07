@@ -83,6 +83,17 @@ struct NativeAdrenoSubmitStats {
  * unmapped handle, table pool or a range that includes unreadable bytes.
  * A failed ring commit that poisons the ring keeps every reference and the
  * submit object unusable; only an independent reset may reclaim them. */
+/* native_adreno_perf (NativeAdrenoSubmit.cpp): PASS totals, the long-job capture count, the capture (IB1 up to 1024 dwords, the first
+ * IB2 up to 256), then GPU time per process (NativeAdrenoPerfProcs rows: pid, 5 words of its name, then jobs, their us, jobs over 8 ms,
+ * over 16 ms and the longest us; the last row, pid 0, holds every process without a row of its own), then the compute kernels that
+ * dispatched 1024-thread groups (NativeMetal SetMetadata CSFN): a count, then NativeAdrenoPerfCs rows of the pid and the 16 words sent;
+ * last the long job's compute shader: SP_CS_BASE lo/hi, SP_CS_INSTR_SIZE, words read, then its words (up to NativeAdrenoPerfShaderMax). */
+enum : uint32_t {NativeAdrenoPerfLongIbAt=33,NativeAdrenoPerfIb1Max=1024,NativeAdrenoPerfIb2Max=256,
+    NativeAdrenoPerfLongIb=5+NativeAdrenoPerfIb1Max+2+NativeAdrenoPerfIb2Max,
+    NativeAdrenoPerfProcsAt=NativeAdrenoPerfLongIbAt+NativeAdrenoPerfLongIb,NativeAdrenoPerfProcs=8,NativeAdrenoPerfProcWords=22,
+    NativeAdrenoPerfCsAt=NativeAdrenoPerfProcsAt+NativeAdrenoPerfProcs*NativeAdrenoPerfProcWords,NativeAdrenoPerfCs=8,NativeAdrenoPerfCsWords=17,
+    NativeAdrenoPerfShaderAt=NativeAdrenoPerfCsAt+1+NativeAdrenoPerfCs*NativeAdrenoPerfCsWords,NativeAdrenoPerfShaderMax=1024,
+    NativeAdrenoPerfWords=NativeAdrenoPerfShaderAt+4+NativeAdrenoPerfShaderMax};
 class NativeAdrenoSubmit final {
 public:
     /* Everything the switch needs beyond the rings: the GPU's register window for the trigger registers, the GPU addresses of
@@ -139,6 +150,7 @@ private:
     uint32_t hang_fence_=0,progress_retries_=0,last_cp_[6]{},last_bv_[5]{};
     bool madeProgress();
     void rememberProgress();
+    void captureLongJob(const NativeAdrenoVm &vm,const Job &job,uint64_t us);
     NativeAdrenoVm *vm_=nullptr;   /* the default VM: the kernel's table, installed at bring-up */
     /* Page table switching between processes: mode 0 none (one table for everything), 1 the CPU writes TTBR0 while the GPU is idle,
      * 2 the CP switches in the ring (CP_SMMU_TABLE_UPDATE). table_vm_ is the VM whose table the GPU runs after the queued work. */
@@ -170,7 +182,7 @@ private:
      * CP to run them. The ring is then given up for good (preempt_dead_, with the reason) and the GPU restart replays what it holds on
      * the first ring (stranded_: recover() starts from the oldest job that never ran). */
     /* msm's DRM_MSM_HANGCHECK_DEFAULT_PERIOD: a job is judged only after it has waited one whole period. */
-    enum : uint32_t {HangcheckPeriodUs=500000};
+    enum : uint32_t {HangcheckPeriodUs=500000,LongJobCaptureUs=100000};
     enum : uint32_t {PreemptSwitchTimeoutUs=1000000,PreemptStrandedUs=2000000,
         PreemptAgingDefaultUs=20000,PreemptAgingMinUs=1000,PreemptAgingMaxUs=1000000,PreemptAgingSliceUs=2000,
         PreemptMinSliceDefaultUs=1200,PreemptMinSliceMaxUs=4000,
