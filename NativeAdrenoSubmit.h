@@ -138,6 +138,7 @@ private:
      * with the BV thread's (NativeAdrenoRing::bvProgressState): a visibility pass that BR waits for is progress too. */
     uint32_t hang_fence_=0,progress_retries_=0,last_cp_[6]{},last_bv_[5]{};
     bool madeProgress();
+    void rememberProgress();
     NativeAdrenoVm *vm_=nullptr;   /* the default VM: the kernel's table, installed at bring-up */
     /* Page table switching between processes: mode 0 none (one table for everything), 1 the CPU writes TTBR0 while the GPU is idle,
      * 2 the CP switches in the ring (CP_SMMU_TABLE_UPDATE). table_vm_ is the VM whose table the GPU runs after the queued work. */
@@ -168,6 +169,8 @@ private:
     /* A switch that cannot be made (the trigger refused, or the CP did not finish one in time) leaves the second ring's jobs without a
      * CP to run them. The ring is then given up for good (preempt_dead_, with the reason) and the GPU restart replays what it holds on
      * the first ring (stranded_: recover() starts from the oldest job that never ran). */
+    /* msm's DRM_MSM_HANGCHECK_DEFAULT_PERIOD: a job is judged only after it has waited one whole period. */
+    enum : uint32_t {HangcheckPeriodUs=500000};
     enum : uint32_t {PreemptSwitchTimeoutUs=1000000,PreemptStrandedUs=2000000,
         PreemptAgingDefaultUs=20000,PreemptAgingMinUs=1000,PreemptAgingMaxUs=1000000,PreemptAgingSliceUs=2000,
         PreemptMinSliceDefaultUs=1200,PreemptMinSliceMaxUs=4000,
@@ -342,6 +345,8 @@ public:
      * since the last check while work is pending and the CP made no progress either (a6xx_progress: IB1/IB2 base and remaining words, at
      * most DRM_MSM_HANGCHECK_PROGRESS_RETRIES (3) checks in a row on one fence). */
     IOReturn hangCheck(bool *hung);
+    /* An active job's submit time (us on the ring clock), the GPU level then and its queue, for the hang record. */
+    bool jobInfo(uint32_t fence,uint64_t *submit_us,uint32_t *level,uint64_t *queue);
     /* A fault or hang retires the guilty fence and replays later jobs. A scheduling rescue replays every unfinished job from
      * oldest onward. fault_status selects fault recovery even when a ring switch stranded pending work. The guilty VM receives
      * noteHang; an unusable VM gets empty commands on replay. Callers serialize this with every other method. */

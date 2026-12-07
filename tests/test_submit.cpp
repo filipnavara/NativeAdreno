@@ -412,6 +412,23 @@ int main()
         CHECK(native_adreno_stall_hang==2 && native_adreno_stall[18]==0x25);
         for(uint32_t reg:{0x0a66u,0x0a6du,0x0a70u,0x0a71u,0x0a74u,0x0a90u,0x0a91u})cp.regs[reg]=0;
     }
+    /* msm restarts its hangcheck timer on every submission: a job that arrives after an idle stretch is not hung before it has waited a
+     * whole period, even with the CP looking as it did at an earlier check (pooled IBs repeat addresses); still standing after one, it is. */
+    {
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);
+        NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};
+        uint32_t fence=0;bool hung=true;
+        clock_us=1000000;
+        CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && !hung);   /* nothing submitted */
+        CHECK(p.submit.submit(&p.vm,&buffer,1,5,&fence,&ringclock)==kIOReturnSuccess && fence==1);
+        clock_us+=9000;
+        CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && !hung);   /* 9 ms old, the CP unchanged */
+        clock_us+=200000;
+        CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && !hung);   /* 209 ms */
+        clock_us+=400000;
+        CHECK(p.submit.hangCheck(&hung)==kIOReturnSuccess && hung);    /* 609 ms and the CP still */
+        std::puts("PASS hangcheck judges a job only after it waited a whole period");
+    }
     {
         Path p;CHECK(exposed(p)==kIOReturnSuccess);NativeAdrenoRing low;
         uint32_t lowmem[8192]{},lowfence[1024]{};uint8_t rec[2][64]{},info[2][32]{};

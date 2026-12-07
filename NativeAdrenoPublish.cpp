@@ -22,6 +22,7 @@
 #include <libkern/c++/OSData.h>
 #include <string.h>
 #include <kern/thread.h>
+#include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <kern/clock.h>
 #include "NativeAdrenoUserClient.h"
@@ -422,6 +423,15 @@ extern "C" {volatile uint32_t native_adreno_recovery[8];}
  * FSYNR0. A latched FSR fails every later table operation's proof of the bank, so a restart that left it would poison the tables. */
 extern "C" {volatile uint32_t native_adreno_recovery_fault[5];}
 extern "C" volatile uint32_t native_adreno_stall[2+NativeAdrenoRingStallWords];
+/* The GPU's power and clock around each of the first four hangs (BootLog's [gpu hang power] rows): [0] hang number, [1] GPU busy
+ * share over the last hangcheck window in permille (GMU XO busy counter, from the governor's samples), [2] that window's ms, [3] the
+ * governor's level and [4] MHz then, [5] votes so far, [6] the longest vote's us, [7] ms since the last vote ended, [8] the stalled
+ * job's age in ms (0: unknown), [9] the GPU level when it was submitted, [10] its fence, [11] its queue (low word). */
+extern "C" {volatile uint32_t native_adreno_hang_power[4][12];}
+extern "C" volatile uint32_t native_gpu_dcvs[15] __attribute__((weak_import));
+extern "C" volatile uint32_t native_gpu_mhz __attribute__((weak_import));
+extern "C" volatile uint64_t native_gpu_busy_sample[2] __attribute__((weak_import));
+extern "C" volatile uint32_t native_gpu_vote_us[5] __attribute__((weak_import));
 extern "C" volatile uint32_t native_adreno_stall_capture_status;
 /* The first recoveries retain their pre-reset state in the persistent GPU
  * metadata as well as the kernel log. Never issue GPU work from this path. */
@@ -443,10 +453,16 @@ extern "C" void native_adreno_set_restart(NativeAdrenoRestart restart,void *cook
  * GPU through the board's hook and replays the other submissions (recover_worker). Without a hook a hang is only counted. */
 static void nativeAdrenoHangcheck(void *,wait_result_t)
 {
+    uint64_t last_busy=0,last_busy_at=0;
     for(;;) {
         IOSleep(500);
         IOLockLock(g.lock);
         waitRetireIdleLocked();
+        /* The governor's busy-counter sample at this check and at the previous one: how busy the GPU was over the window. */
+        const uint64_t busy=&native_gpu_busy_sample?native_gpu_busy_sample[0]:0,busy_at=&native_gpu_busy_sample?native_gpu_busy_sample[1]:0;
+        uint64_t window_ns=0;
+        if(last_busy_at && busy_at>last_busy_at)absolutetime_to_nanoseconds(busy_at-last_busy_at,&window_ns);
+        const uint64_t busy_ns=busy>=last_busy?(busy-last_busy)*625/12:0;   /* 52.083 ns per 19.2 MHz XO tick */
         bool hung=false;
         const IOReturn checked=g.submit?g.submit->hangCheck(&hung):kIOReturnSuccess;
         static IOReturn last_check=0;
@@ -456,10 +472,39 @@ static void nativeAdrenoHangcheck(void *,wait_result_t)
             recoveryLine(text);
         }
         last_check=checked;
+        last_busy=busy;last_busy_at=busy_at;
         if(g.submit && !checked && hung) {
             native_adreno_recovery[0]=native_adreno_recovery[0]+1;
             const uint32_t recovery=native_adreno_recovery[0];
             const bool record=recovery<=16;
+            if(recovery<=4) {
+                volatile uint32_t *p=native_adreno_hang_power[recovery-1];
+                const uint32_t fence=native_adreno_stall[0];
+                p[0]=recovery;
+                p[1]=window_ns?uint32_t((busy_ns>window_ns?window_ns:busy_ns)*1000/window_ns):0xffffffffu;
+                p[2]=uint32_t(window_ns/1000000);
+                p[3]=&native_gpu_dcvs?native_gpu_dcvs[1]:0;
+                p[4]=&native_gpu_mhz?native_gpu_mhz:0;
+                p[5]=&native_gpu_vote_us?native_gpu_vote_us[0]:0;
+                p[6]=&native_gpu_vote_us?native_gpu_vote_us[2]:0;
+                uint64_t since_ns=0;
+                if(&native_gpu_vote_us) {
+                    const uint64_t ended=(uint64_t)native_gpu_vote_us[4]<<32|native_gpu_vote_us[3],now_abs=mach_absolute_time();
+                    if(ended && now_abs>ended)absolutetime_to_nanoseconds(now_abs-ended,&since_ns);
+                }
+                p[7]=uint32_t(since_ns/1000000);
+                uint64_t submit_us=0,queue=0;uint32_t level=0;
+                const uint64_t now_us=g.clock.now_us?g.clock.now_us(g.clock.cookie):0;
+                if(g.submit->jobInfo(fence,&submit_us,&level,&queue) && submit_us && now_us>submit_us)p[8]=uint32_t((now_us-submit_us)/1000);
+                else p[8]=0;
+                p[9]=level;p[10]=fence;p[11]=uint32_t(queue);
+                char text[88];
+                snprintf(text,sizeof text,"hang #%u busy=%u/1000 of %ums lvl=%u %uMHz votes=%u max=%uus since=%ums",
+                         recovery,p[1],p[2],p[3],p[4],p[5],p[6],p[7]);
+                recoveryLine(text);
+                snprintf(text,sizeof text,"hang #%u job fence=%u age=%ums lvl@submit=%u queue=%x",recovery,p[10],p[8],p[9],p[11]);
+                recoveryLine(text);
+            }
             if(record) {
                 char text[88];
                 const uint64_t now=g.clock.now_us?g.clock.now_us(g.clock.cookie):0;

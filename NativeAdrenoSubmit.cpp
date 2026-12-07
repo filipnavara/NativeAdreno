@@ -381,6 +381,15 @@ NativeAdrenoSubmit::Job *NativeAdrenoSubmit::find(uint32_t fence)
     if(fence)for(auto &job:jobs_)if(job.active && job.fence==fence)return &job;
     return nullptr;
 }
+bool NativeAdrenoSubmit::jobInfo(uint32_t fence,uint64_t *submit_us,uint32_t *level,uint64_t *queue)
+{
+    const Job *job=find(fence);
+    if(!job)return false;
+    if(submit_us)*submit_us=job->submit_us;
+    if(level)*level=job->level;
+    if(queue)*queue=job->queue;
+    return true;
+}
 NativeAdrenoSubmit::Job *NativeAdrenoSubmit::free()
 {
     for(auto &job:jobs_)if(!job.active)return &job;
@@ -1536,6 +1545,15 @@ bool NativeAdrenoSubmit::madeProgress()
     ++progress_retries_;
     return true;
 }
+/* The CP position the next check compares with, taken whenever a fence starts afresh. Pooled IBs put the CP of a new frame at the
+ * same address and offset as an old one, so a snapshot left from an earlier frame can look like a CP that never moved. */
+void NativeAdrenoSubmit::rememberProgress()
+{
+    uint32_t state[6]={},bv[5]={};
+    if(ring(0)->progressState(state) || ring(0)->bvProgressState(bv))return;
+    for(unsigned i=0;i<6;++i)last_cp_[i]=state[i];
+    for(unsigned i=0;i<5;++i)last_bv_[i]=bv[i];
+}
 IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
 {
     if(!hung)return kIOReturnBadArgument;*hung=false;
@@ -1574,8 +1592,19 @@ IOReturn NativeAdrenoSubmit::hangCheck(bool *hung)
     NativeAdrenoRing *const r=ringOfFence(last)?ringOfFence(last):ring(0);
     uint32_t fence=0;
     if(r->observeFence(last,nullptr,0,&fence)==NativeAdrenoRingFencePoisoned)return poison();
-    if(fence!=hang_fence_) {hang_fence_=fence;progress_retries_=0;return kIOReturnSuccess;}
-    if(fence>=last || madeProgress())return kIOReturnSuccess;
+    if(fence!=hang_fence_) {hang_fence_=fence;progress_retries_=0;rememberProgress();return kIOReturnSuccess;}
+    if(fence>=last) {rememberProgress();return kIOReturnSuccess;}
+    /* msm restarts its hangcheck timer on every submission (msm_gpu_submit): a job that arrived after an idle stretch has not waited a
+     * period yet, however long ago the fence last moved. */
+    {
+        const Job *pending=find(fence+1);
+        const uint64_t now=clock_now_?clock_now_(clock_cookie_):0;
+        if(pending && pending->submit_us && now>=pending->submit_us && now-pending->submit_us<HangcheckPeriodUs) {
+            rememberProgress();
+            return kIOReturnSuccess;
+        }
+    }
+    if(madeProgress())return kIOReturnSuccess;
     progress_retries_=0;++stats_.hangs;*hung=true;
     /* Where the CP stopped, before the restart clears it. */
     native_adreno_stall_hang=0;
