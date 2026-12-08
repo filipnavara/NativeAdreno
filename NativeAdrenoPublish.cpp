@@ -82,6 +82,30 @@ extern "C" {volatile uint32_t native_adreno_view_diag[6],native_adreno_view_kept
  * to none. A view mapped twice is billed twice and counted once here. */
 volatile uint32_t native_adreno_view_owners[24][4];
 }
+/* The most BO view memory each process name held at once (native_adreno_perf from NativeAdrenoPerfViewsAt, layout in NativeAdrenoSubmit.h),
+ * kept after the process exits: the views count toward the footprint its memory limit judges, and widget extensions die at 30 MB. */
+extern "C" volatile uint32_t *native_adreno_perf;
+static void noteViewMapped(int32_t pid,uint64_t bytes)
+{
+    NativeAdrenoNoteHolder(native_adreno_view_owners,pid,int64_t(bytes));
+    if(!native_adreno_perf)return;
+    uint32_t live=0,views=0;
+    for(unsigned i=0;i<24;++i)if(native_adreno_view_owners[i][2] && native_adreno_view_owners[i][0]==(uint32_t)pid) {
+        live=native_adreno_view_owners[i][1];views=native_adreno_view_owners[i][2];break;
+    }
+    char name[20]={};proc_selfname(name,sizeof name);
+    volatile uint32_t *rows=native_adreno_perf+NativeAdrenoPerfViewsAt,*row=nullptr,*least=rows;
+    for(unsigned r=0;r<NativeAdrenoPerfViews && !row;++r) {
+        volatile uint32_t *q=rows+r*NativeAdrenoPerfViewWords;
+        if(!q[0] || !memcmp((const void *)q,name,sizeof name))row=q;
+        else if(q[5]<least[5])least=q;
+    }
+    if(!row) {if(least[5]>=live)return;row=least;for(unsigned i=0;i<NativeAdrenoPerfViewWords;++i)row[i]=0;}
+    if(!row[0])memcpy((void *)row,name,sizeof name);
+    if(live>row[5]) {row[5]=live;row[6]=views;}
+    const uint32_t kib=(uint32_t)(bytes>>10);
+    if(kib>row[7])row[7]=kib;
+}
 
 /* The open type the Adreno plugin passes to IOServiceOpen ('AG'); it lets the driver tell the plugin from the original IOGPU library
  * (type 1 plus an API value) and from any other client of the accelerator. */
@@ -936,7 +960,7 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
          * pages keep the object's attribute (no device-pager view sets them back, int-160) and live while the view does. */
         IOMemoryDescriptor *descriptor=backing->descriptor();
         descriptor->retain();v->token=type;v->descriptor=descriptor;v->bytes=backing->bytes();
-        NativeAdrenoNoteHolder(native_adreno_view_owners,pid_,int64_t(v->bytes));
+        noteViewMapped(pid_,v->bytes);
         descriptor->retain();*memory=descriptor;
         *options=kIOMapAnywhere;
         native_adreno_view_diag[1]=native_adreno_view_diag[1]+1;
@@ -949,7 +973,7 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
         if(!descriptor)status=v && !v->descriptor?kIOReturnNoMemory:kIOReturnNoResources;
         else {
             v->token=type;v->descriptor=descriptor;v->bytes=backing->bytes();   /* the cache keeps make()'s reference */
-            NativeAdrenoNoteHolder(native_adreno_view_owners,pid_,int64_t(v->bytes));
+            noteViewMapped(pid_,v->bytes);
             descriptor->retain();*memory=descriptor;
             *options=kIOMapAnywhere|kIOMapWriteCombineCache;
             native_adreno_view_diag[1]=native_adreno_view_diag[1]+1;
@@ -979,7 +1003,7 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
                     bool cached=false;
                     if(v && !v->descriptor) {
                         v->token=type;v->descriptor=descriptor;v->bytes=backing->bytes();descriptor->retain();cached=true;
-                        NativeAdrenoNoteHolder(native_adreno_view_owners,pid_,int64_t(v->bytes));
+                        noteViewMapped(pid_,v->bytes);
                     }
                     if(!cached) {
                         /* Never hand out a view that cannot be torn down again. */
