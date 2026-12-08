@@ -34,7 +34,9 @@
 
 extern "C" void proc_selfname(char *, int);
 extern "C" int proc_selfpid(void);
-extern "C" void sheng_sched_note_gpu_client_thread(void) __attribute__((weak_import));
+/* Provided by the sheng scheduler patch. The kernel is linked statically, where an undefined weak_import symbol still
+   fails the link, so boards without that patch get this weak no-op and the patch's strong definition wins on sheng. */
+extern "C" __attribute__((weak)) void sheng_sched_note_gpu_client_thread(void) {}
 /* Submission callers hold g.lock. Keep the first failures outside the rolling
  * trace so a later snapshot still identifies the rejected IB. */
 extern "C" {
@@ -1225,8 +1227,7 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
         dispatched=mach_absolute_time();
         unlockTimed(lockWait);
         if((method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest) &&
-           !status && !connection->kernel_ && !isRenderServer(connection->name_,sizeof(connection->name_)) &&
-           &sheng_sched_note_gpu_client_thread)
+           !status && !connection->kernel_ && !isRenderServer(connection->name_,sizeof(connection->name_)))
             sheng_sched_note_gpu_client_thread();
         const bool taken=offered && !pages.held();
         NativeAdrenoMemory::discardSystem(&pages);
