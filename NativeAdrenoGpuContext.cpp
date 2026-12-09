@@ -5,6 +5,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <kern/task.h>
 #include "AdrenoPM4.h"
+extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);
 
 extern "C" volatile uint32_t native_adreno_pool_mib,native_adreno_pool_stats[8];
 extern "C" volatile uint32_t native_adreno_wc_enabled,native_adreno_owned_coherent;
@@ -37,6 +38,9 @@ IOReturn NativeAdrenoGpuContext::bringUp(const ArmSmmu4KIo *io,unsigned bank,uns
     }
     /* The BO pool, taken first, while the VM still has long contiguous runs (sheng-gpu-pool MiB, 0 = none): what one chunk cannot have at
      * one size is tried at the next smaller, up to the size asked for; none is not an error, user BOs then come from the system. */
+    /* gpu-pool-mib=N sizes it here: the board's bring-up reaches this before NativeAdrenoService reads gpu-pool, which is also the
+     * pool's on/recycle switch (NativeAdrenoPool.cpp), not a size. */
+    {uint32_t mib=0;if(PE_parse_boot_argn("gpu-pool-mib",&mib,sizeof mib))native_adreno_pool_mib=mib;}
     if(!status && native_adreno_pool_mib && !NativeAdrenoMemory::poolBytes()) {
         size_t want=(size_t)native_adreno_pool_mib<<20;
         IOReturn pooled=kIOReturnSuccess;
