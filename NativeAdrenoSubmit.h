@@ -364,6 +364,11 @@ public:
     IOReturn hangCheck(bool *hung);
     /* An active job's submit time (us on the ring clock), the GPU level then and its queue, for the hang record. */
     bool jobInfo(uint32_t fence,uint64_t *submit_us,uint32_t *level,uint64_t *queue);
+    /* A hung job, for the hang report: [0] its ring, [1] owner pid, [2] priority (int8) | role << 8 | loaded << 16 | flight << 24 at
+     * submission, [3..4] its address space's TTBR0, [5..6] ring 0's and [7..8] ring 1's last executed table (0: none or one ring),
+     * [9..12] the SMMU context's FSR, FAR lo, FAR hi, FSYNR0 as they read now (not cleared), [13] the ring the CP runs, [14] a switch
+     * in flight, [15] the job's IB bytes. False when no active job has that fence. */
+    bool hangDetail(uint32_t fence,uint32_t out[16]);
     /* A fault or hang retires the guilty fence and replays later jobs. A scheduling rescue replays every unfinished job from
      * oldest onward. fault_status selects fault recovery even when a ring switch stranded pending work. The guilty VM receives
      * noteHang; an unusable VM gets empty commands on replay. Callers serialize this with every other method. */

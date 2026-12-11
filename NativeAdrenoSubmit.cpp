@@ -404,6 +404,26 @@ bool NativeAdrenoSubmit::jobInfo(uint32_t fence,uint64_t *submit_us,uint32_t *le
     if(queue)*queue=job->queue;
     return true;
 }
+bool NativeAdrenoSubmit::hangDetail(uint32_t fence,uint32_t out[16])
+{
+    for(unsigned i=0;i<16;++i)out[i]=0;
+    const Job *job=find(fence);
+    if(!job)return false;
+    out[0]=job->ring;out[1]=uint32_t(job->owner);
+    out[2]=uint32_t(uint8_t(job->priority))|uint32_t(job->role)<<8|uint32_t(job->loaded)<<16|uint32_t(job->flight)<<24;
+    const uint64_t table=job->vm?job->vm->ttbr0():0;
+    out[3]=uint32_t(table);out[4]=uint32_t(table>>32);
+    for(unsigned i=0;i<ring_count_ && i<2;++i) {
+        uint64_t executed=0;
+        if(preemption() && ring(i) && ring(i)->executedTable(&executed))executed=0;
+        out[5+2*i]=uint32_t(executed);out[6+2*i]=uint32_t(executed>>32);
+    }
+    uint32_t fault[4]={};
+    if(vm_ && !vm_->faultState(fault))for(unsigned i=0;i<4;++i)out[9+i]=fault[i];
+    out[13]=preemption()?preempt_.loaded():0;out[14]=preemption() && preempt_.inFlight()?1:0;
+    out[15]=job->ib_bytes;
+    return true;
+}
 NativeAdrenoSubmit::Job *NativeAdrenoSubmit::free()
 {
     for(auto &job:jobs_)if(!job.active)return &job;

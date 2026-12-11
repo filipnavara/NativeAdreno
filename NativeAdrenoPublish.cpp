@@ -530,6 +530,23 @@ static void nativeAdrenoHangcheck(void *,wait_result_t)
                 recoveryLine(text);
                 snprintf(text,sizeof text,"hang #%u job fence=%u age=%ums lvl@submit=%u queue=%x",recovery,p[10],p[8],p[9],p[11]);
                 recoveryLine(text);
+                /* Which ring and process, and the page table the SMMU holds against the job's and each ring's last executed one. */
+                uint32_t d[16]={};
+                if(g.submit->hangDetail(fence,d)) {
+                    uint64_t hw=0;
+                    const IOReturn hw_status=g.context?g.context->readTtbr0(&hw):kIOReturnNotReady;
+                    snprintf(text,sizeof text,"hang #%u ring=%u pid=%u prio=%x ib=%u cp-ring=%u flight=%u",recovery,d[0],d[1],d[2],d[15],
+                             d[13],d[14]);
+                    recoveryLine(text);
+                    snprintf(text,sizeof text,"hang #%u ttbr hw=%llx(%x) job=%llx",recovery,hw,uint32_t(hw_status),
+                             (unsigned long long)((uint64_t)d[4]<<32|d[3]));
+                    recoveryLine(text);
+                    snprintf(text,sizeof text,"hang #%u exec r0=%llx r1=%llx",recovery,(unsigned long long)((uint64_t)d[6]<<32|d[5]),
+                             (unsigned long long)((uint64_t)d[8]<<32|d[7]));
+                    recoveryLine(text);
+                    snprintf(text,sizeof text,"hang #%u smmu fsr=%x far=%x:%x fsynr=%x",recovery,d[9],d[11],d[10],d[12]);
+                    recoveryLine(text);
+                }
             }
             if(record) {
                 char text[88];
