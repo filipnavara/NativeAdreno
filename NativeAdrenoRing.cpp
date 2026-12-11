@@ -647,7 +647,10 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
     if(!attached_ || poisoned_)return kIOReturnNotReady;
     if(!words || !word_count || word_count>SIZE_MAX/sizeof(uint32_t))return kIOReturnBadArgument;
     const uint32_t size_words=(uint32_t)(ring_bytes_/4),mask=size_words-1;
-    const bool reset=framed && reset_pending_,table=reset && table_pending_;
+    /* With preemption every framed submission starts from a reset context: the CP may switch rings at the yield before it and resume
+     * here after the other ring's work (SKIP_SAVE_RESTORE: nothing of it is put back), and a job of the same address space carries no
+     * reset of its own. Without it a WebKit job resumed after the compositor's stalled BR and BV inside its first IB (nm151, nm152). */
+    const bool reset=framed && (reset_pending_ || preempt_),table=reset && table_pending_;
     /* A plain (kernel) submission cannot carry the switch: a pending table waits for the next framed one. */
     const uint32_t extra=framed?RingPrologueWords+(reset?resetWords():0)+(table?RingTableWords+(preempt_?RingTableSnapshotWords:0):0)+RingFramedFenceWords+
         (stamps_?2*RingStampWords:0)+(preempt_?RingPseudoWords+RingYieldWords:0):RingFenceWords;

@@ -166,7 +166,7 @@ bool NativeAdrenoPreempt::trigger(uint32_t ring,bool uses_gmem)
         io_.write32(io_.cookie,regs_->ctxsw_restore_addr+1,(uint32_t)(record>>32)))
         {stats_.faulted++;closeEvent(3);releaseKeepalive();return false;}
     if(io_.barrier(io_.cookie)) {stats_.faulted++;closeEvent(3);releaseKeepalive();return false;}
-    const uint32_t cntl=CntlStop|CntlLevel1|CntlSkipSaveRestore|(uses_gmem?CntlUsesGmem:0);
+    const uint32_t cntl=CntlStop|(io_.ring_level_only?0u:CntlLevel1)|CntlSkipSaveRestore|(uses_gmem?CntlUsesGmem:0);
     if(io_.write32(io_.cookie,regs_->ctxsw_cntl,cntl)) {stats_.faulted++;closeEvent(3);releaseKeepalive();return false;}
     event_[6]=readCntl();
     next_=ring;armed_=true;

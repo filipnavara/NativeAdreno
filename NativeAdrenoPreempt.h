@@ -43,6 +43,9 @@ struct NativeAdrenoPreemptIo {
     int (*gmu_write32)(void *, uint32_t dword_offset, uint32_t value);
     /* The generation's register offsets (NativeAdrenoRegisterTable); null means gen7, as the A740 boards that predate it. */
     const NativeAdrenoRegisters *regs;
+    /* 1: CP_CONTEXT_SWITCH_CNTL LEVEL 0, a switch only at a ring's CP_CONTEXT_SWITCH_YIELD; 0 (the A740 boards'): LEVEL 1 as msm, where
+     * the CP may also stop inside an IB at a render-mode marker, which SKIP_SAVE_RESTORE resumes without its state. */
+    uint32_t ring_level_only;
 };
 
 struct NativeAdrenoPreemptStats {
