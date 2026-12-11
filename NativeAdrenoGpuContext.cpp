@@ -9,6 +9,8 @@ extern "C" boolean_t PE_parse_boot_argn(const char *,void *,int);
 
 extern "C" volatile uint32_t native_adreno_pool_mib,native_adreno_pool_stats[8];
 extern "C" volatile uint32_t native_adreno_wc_enabled,native_adreno_owned_coherent;
+static_assert(uint64_t(GpuPreemptRecord1Iova)-uint64_t(GpuPreemptRecordIova)>=uint64_t(GpuPreemptRecordBytes),"the rings' preemption records overlap");
+static_assert(uint64_t(GpuPreemptRecord1Iova)+uint64_t(GpuPreemptRecordBytes)<=uint64_t(GpuPreemptSmmuIova),"ring 1's record runs into the SMMU info pages");
 static const uint64_t kIovas[GpuBufferCount]={GpuSqeIova,GpuRingIova,GpuMemptrsIova,GpuPwrupIova,GpuScratchIova,
     GpuPreemptRecordIova,GpuPreemptRecord1Iova,GpuPreemptSmmuIova,GpuPreemptSmmu1Iova,GpuRing1Iova,GpuMemptrs1Iova};
 static const size_t kBytes[GpuBufferCount]={GpuSqeBytes,GpuRingBytes,GpuPageBytes,GpuPageBytes,GpuPageBytes,

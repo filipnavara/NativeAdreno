@@ -17,10 +17,10 @@
 enum : uint64_t {
     GpuSqeIova=0x100000, GpuRingIova=0x200000, GpuMemptrsIova=0x300000, GpuPwrupIova=0x301000,
     GpuScratchIova=0x302000,
-    /* The two rings' CP preemption state (NativeAdrenoPreempt): a record per ring of PREEMPT_RECORD_SIZE (4192 KiB, what the CP
+    /* The two rings' CP preemption state (NativeAdrenoPreempt): a record per ring of PREEMPT_RECORD_SIZE (GpuPreemptRecordBytes, what the CP
      * writes its save area into; msm's PREEMPT_RECORD_SIZE) and the a7xx_cp_smmu_info page its switch reads, then the second
      * ring and its memptrs. */
-    GpuPreemptRecordIova=0x10000000, GpuPreemptRecord1Iova=0x10000000+0x418000,
+    GpuPreemptRecordIova=0x10000000, GpuPreemptRecord1Iova=0x10000000+0x480000,
     GpuPreemptSmmuIova=0x20000000, GpuPreemptSmmu1Iova=0x20001000,
     GpuRing1Iova=0x30000000, GpuMemptrs1Iova=0x30008000,
     /* Where every process's own buffers start, as msm's per-process VM (adreno_gpu.h ADRENO_VM_START), above the kernel buffers and
@@ -33,9 +33,10 @@ enum : uint16_t {GpuNoStream=0xffff};
 enum : size_t {
     /* asteroids: 128 KiB holds the A810's gen80300_sqe.fw as well as a740_sqe.fw. */
     GpuSqeBytes=0x20000, GpuRingBytes=0x8000, GpuPageBytes=0x1000,
-    /* PREEMPT_RECORD_SIZE(adreno_gpu) = info->preempt_record_size, 4192 KiB where the catalog has none (a6xx_gpu.h); the CP stores
-     * its save area in it, so the size is the firmware's, not ours. */
-    GpuPreemptRecordBytes=4192*1024,
+    /* PREEMPT_RECORD_SIZE(adreno_gpu) = info->preempt_record_size (a6xx_gpu.h): 4192 KiB for the A740, 4558 KiB for the A810
+     * (a6xx_catalog.c, A810_PREEMPT_RECORD_BYTES). The CP stores its save area in it, so the size is the firmware's, not ours:
+     * 4608 KiB holds either, and ring 1's record starts that far after ring 0's. */
+    GpuPreemptRecordBytes=4608*1024,
     GpuBufferCount=11
 };
 struct NativeAdrenoGpuBuffer {uint64_t physical,bytes,iova;};

@@ -685,7 +685,8 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
     if(give_wptr) {if(writeWptr(end))return kIOReturnIOError;}
     else restore_wptr_=true;
     next_=end;seqno_=number;*fence=number;++submissions_;
-    if(native_adreno_ring_hook)native_adreno_ring_hook(number);
+    /* The board's hook times the first ring's fences, one sequence; the second ring's numbers are its own. */
+    if(native_adreno_ring_hook && !secondary_)native_adreno_ring_hook(number);
     if(reset)reset_pending_=false;
     if(table) {table_pending_=false;native_adreno_table_switches[0]=native_adreno_table_switches[0]+1;}
     return kIOReturnSuccess;

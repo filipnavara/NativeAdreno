@@ -4,6 +4,7 @@
 #include <IOKit/IOTypes.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "NativeAdrenoRegisters.h"
 
 /* A6XX..A7XX CP context switch between two rings, as msm's a6xx_preempt.c drives it: the CP keeps one ring loaded and saves
  * and restores the other's state through a preemption record the CPU fills in. Every constant below is from the pinned
@@ -40,6 +41,8 @@ struct NativeAdrenoPreemptIo {
      * as a6xx_gmu.xml writes it (0x1f8c4). */
     void *gmu_cookie;
     int (*gmu_write32)(void *, uint32_t dword_offset, uint32_t value);
+    /* The generation's register offsets (NativeAdrenoRegisterTable); null means gen7, as the A740 boards that predate it. */
+    const NativeAdrenoRegisters *regs;
 };
 
 struct NativeAdrenoPreemptStats {
@@ -64,6 +67,7 @@ extern "C" volatile uint32_t native_adreno_switch_count;
 class NativeAdrenoPreempt final {
     NativeAdrenoPreemptIo io_{};
     NativeAdrenoPreemptRings rings_{};
+    const NativeAdrenoRegisters *regs_=NativeAdrenoRegisterTable::gen7();
     uint32_t loaded_=0;   /* the ring the CP runs */
     uint32_t next_=0;     /* the ring a switch in flight goes to */
     bool armed_=false;    /* a switch was triggered and its STOP bit not yet seen cleared */

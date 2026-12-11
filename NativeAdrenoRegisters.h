@@ -35,6 +35,12 @@ struct NativeAdrenoRegisters {
     /* Timer. */
     uint32_t cp_always_on_counter;       /* 64-bit, low then high */
     uint32_t gmu_always_on_low;          /* high is the next dword */
+    /* Ring preemption (NativeAdrenoPreempt, a6xx_preempt.c / a8xx_preempt.c): CP_CONTEXT_SWITCH_CNTL, its SMMU_INFO and
+     * PRIV_NON_SECURE_RESTORE_ADDR (64-bit), RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE, the GMU's
+     * GMU_PWR_COL_PREEMPT_KEEPALIVE (a6xx_gmu.xml dword offset), and what a switch's log row reads: RBBM_STATUS,
+     * CP_RB_RPTR / CP_RB_WPTR and the CP's fault word (gen7 CP_HW_FAULT, gen8 CP_INTERRUPT_STATUS_GLOBAL). */
+    uint32_t ctxsw_cntl, ctxsw_smmu_info, ctxsw_restore_addr, ctxsw_gmem_save_restore, gmu_preempt_keepalive;
+    uint32_t rbbm_status, cp_rb_rptr, cp_rb_wptr, cp_hw_fault;
 };
 /* Gen7: A740 header values where it has them; the rest are the pinned a6xx.xml A7XX offsets the modules used before
  * this table (CP_PROTECT_STATUS 0x0824, CP_SCRATCH(2) 0x0885, RBBM_PERFCTR_SRAM_INIT_CMD/STATUS 0x050e/0x050f) and
@@ -60,6 +66,9 @@ inline constexpr NativeAdrenoRegisters kNativeAdrenoGen7 = {
     /*perfctr_sram_init*/0x050eu,/*perfctr_sram_init_status*/0x050fu,/*perfctr_slice_sram_init*/0u,
     /*cp_always_on_counter*/A740_CP_ALWAYS_ON_COUNTER,
     /*gmu_always_on_low*/0x1f888u,
+    /*ctxsw_cntl*/0x08a0u,/*ctxsw_smmu_info*/0x08a1u,/*ctxsw_restore_addr*/0x08a3u,/*ctxsw_gmem_save_restore*/0x8e50u,
+    /*gmu_preempt_keepalive*/0x1f8c4u,
+    /*rbbm_status*/0x0210u,/*cp_rb_rptr*/0x0806u,/*cp_rb_wptr*/0x0807u,/*cp_hw_fault*/0x0821u,
 };
 /* Gen8: everything from the generated A810 header (A8XX variants, a8xx_gpu.c masks). a8xx_cp_hw_err_irq names the
  * pipe from HWFAULTBR|SWFAULTBR and HWFAULTBV|SWFAULTBV and treats GENMASK(6,0) as the hardware faults. The fence
@@ -93,6 +102,12 @@ inline constexpr NativeAdrenoRegisters kNativeAdrenoGen8 = {
     /*perfctr_slice_sram_init*/A810_RBBM_SLICE_PERFCTR_SRAM_INIT_CMD,
     /*cp_always_on_counter*/A810_CP_ALWAYS_ON_COUNTER,
     /*gmu_always_on_low*/A810_GMU_ALWAYS_ON_COUNTER_L,
+    /*ctxsw_cntl*/A810_CP_CONTEXT_SWITCH_CNTL,/*ctxsw_smmu_info*/A810_CP_CONTEXT_SWITCH_SMMU_INFO,
+    /*ctxsw_restore_addr*/A810_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_ADDR,
+    /*ctxsw_gmem_save_restore*/A810_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE,
+    /*gmu_preempt_keepalive*/A810_GMU_PWR_COL_PREEMPT_KEEPALIVE,
+    /*rbbm_status*/A810_RBBM_STATUS,/*cp_rb_rptr*/A810_CP_RB_RPTR,/*cp_rb_wptr*/A810_CP_RB_WPTR,
+    /*cp_hw_fault*/A810_CP_INTERRUPT_STATUS_GLOBAL,
 };
 /* Header-only, so every build that names its translation units one by one keeps linking. */
 class NativeAdrenoRegisterTable final {

@@ -2,25 +2,19 @@
 #include "NativeAdrenoPreempt.h"
 #include <IOKit/IOLib.h>
 
-/* Pinned definitions, all from registers/adreno/a6xx.xml (dword register indices) and a6xx_preempt.c:
- *   CP_CONTEXT_SWITCH_CNTL 0x08a0, CP_CONTEXT_SWITCH_SMMU_INFO 0x08a1, CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_ADDR 0x08a3,
- *   RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE 0x8e50.
+/* The registers are the generation's (NativeAdrenoRegisters: a6xx.xml's A7XX and A8XX variants; gen8 moves the context-switch
+ * block to 0x08c0 and the GMU keepalive to 0x1f7e5, a8xx_preempt.c). The rest is pinned from a6xx_preempt.c / a8xx_preempt.c:
  * The control word: STOP at bit 0, LEVEL at bits 6..7, USES_GMEM at bit 8, SKIP_SAVE_RESTORE at bit 9 (a6xx_cp_context_switch_cntl).
  * a6xx_preempt_trigger writes LEVEL(1) | USES_GMEM | SKIP_SAVE_RESTORE | STOP with the incoming ring's SMMU info and record
  * already programmed, and keeps the GPU awake with GMU_PWR_COL_PREEMPT_KEEPALIVE until a6xx_preempt_irq finds STOP cleared.
  * A record's magic is A6XX_PREEMPT_RECORD_MAGIC 0xAE399D6E (a6xx_gpu.h) and the SMMU info's GEN7_CP_SMMU_INFO_MAGIC 0x241350d5. */
 enum : uint32_t {
-    PreemptCntl = 0x08a0,
-    PreemptSmmuInfo = 0x08a1,
-    PreemptRestoreAddr = 0x08a3,
-    PreemptGmemSaveRestore = 0x8e50,
     CntlStop = 1u << 0,
     CntlLevel1 = 1u << 6,
     CntlUsesGmem = 1u << 8,
     CntlSkipSaveRestore = 1u << 9,
     RecordMagic = 0xAE399D6Eu,
     SmmuInfoMagic = 0x241350d5u,
-    GmuPreemptKeepalive = 0x1f8c4,   /* a6xx_gmu.xml GMU_PWR_COL_PREEMPT_KEEPALIVE (dword offset in the GMU's window) */
     RecordCntlOffset = 16,      /* magic, info, errno, data, cntl */
     RecordRptrOffset = 20,
     RecordWptrOffset = 24,
@@ -30,7 +24,6 @@ enum : uint32_t {
     RecordBvRptrAddrOffset = 56
 };
 extern "C" {volatile uint32_t native_adreno_switch_log[NativeAdrenoSwitchLogRows][NativeAdrenoSwitchLogWords];volatile uint32_t native_adreno_switch_count;}
-enum : uint32_t {RegRbbmStatus=0x0210,RegRbbmInt0Status=0x0201,RegCpHwFault=0x0821,RegCpRbRptr=0x0806,RegCpRbWptr=0x0807};
 static void put32(uint8_t *at,uint32_t value)
 {
     at[0]=(uint8_t)value;at[1]=(uint8_t)(value>>8);at[2]=(uint8_t)(value>>16);at[3]=(uint8_t)(value>>24);
@@ -94,10 +87,11 @@ IOReturn NativeAdrenoPreempt::attach(const NativeAdrenoPreemptIo *io,const Nativ
     for(uint32_t i=0;i<NativeAdrenoPreemptRingCount;++i)
         if(!rings.record[i] || !rings.smmu_info[i])return kIOReturnBadArgument;
     io_=*io;rings_=rings;loaded_=loaded;next_=loaded;armed_=false;
+    regs_=io->regs?io->regs:NativeAdrenoRegisterTable::gen7();
     now_us_=now;clock_cookie_=clock;
     /* a6xx_preempt_hw_init: the GMEM save and restore on, the SMMU info zeroed (no switch in flight). */
-    if(io_.write32(io_.cookie,PreemptGmemSaveRestore,1) ||
-        io_.write32(io_.cookie,PreemptSmmuInfo,0) || io_.write32(io_.cookie,PreemptSmmuInfo+1,0) ||
+    if(io_.write32(io_.cookie,regs_->ctxsw_gmem_save_restore,1) ||
+        io_.write32(io_.cookie,regs_->ctxsw_smmu_info,0) || io_.write32(io_.cookie,regs_->ctxsw_smmu_info+1,0) ||
         io_.barrier(io_.cookie))return kIOReturnIOError;
     attached_=true;
     return kIOReturnSuccess;
@@ -140,12 +134,12 @@ void NativeAdrenoPreempt::closeEvent(uint32_t outcome)
     row[5]=(row[5]&0xffffu)|outcome<<16;
     uint32_t v=0xffffffffu;
     row[7]=readCntl();
-    row[8]=io_.read32(io_.cookie,RegRbbmStatus,&v)?0xffffffffu:v;v=0xffffffffu;
-    row[9]=io_.read32(io_.cookie,RegRbbmInt0Status,&v)?0xffffffffu:v;v=0xffffffffu;
-    row[10]=io_.read32(io_.cookie,RegCpHwFault,&v)?0xffffffffu:v;
+    row[8]=io_.read32(io_.cookie,regs_->rbbm_status,&v)?0xffffffffu:v;v=0xffffffffu;
+    row[9]=io_.read32(io_.cookie,regs_->rbbm_int_status,&v)?0xffffffffu:v;v=0xffffffffu;
+    row[10]=io_.read32(io_.cookie,regs_->cp_hw_fault,&v)?0xffffffffu:v;
     uint32_t rptr=0xffff,wptr=0xffff;
-    if(!io_.read32(io_.cookie,RegCpRbRptr,&v))rptr=v&0xffff;
-    if(!io_.read32(io_.cookie,RegCpRbWptr,&v))wptr=v&0xffff;
+    if(!io_.read32(io_.cookie,regs_->cp_rb_rptr,&v))rptr=v&0xffff;
+    if(!io_.read32(io_.cookie,regs_->cp_rb_wptr,&v))wptr=v&0xffff;
     row[11]=rptr|wptr<<16;
     snapshot(row,20);
     event_=nullptr;
@@ -161,19 +155,19 @@ bool NativeAdrenoPreempt::trigger(uint32_t ring,bool uses_gmem)
 {
     if(!attached_ || armed_ || ring>=NativeAdrenoPreemptRingCount || ring==loaded_)return false;
     /* Hold the GPU awake before programming any restore register. */
-    if(io_.gmu_write32 && io_.gmu_write32(io_.gmu_cookie,GmuPreemptKeepalive,1))return false;
+    if(io_.gmu_write32 && io_.gmu_write32(io_.gmu_cookie,regs_->gmu_preempt_keepalive,1))return false;
     keepalive_=true;
     if(io_.barrier(io_.cookie)) {releaseKeepalive();return false;}
     const uint64_t info=rings_.smmu_info[ring],record=rings_.record[ring];
     event_=openEvent(ring);
-    if(io_.write32(io_.cookie,PreemptSmmuInfo,(uint32_t)info) ||
-        io_.write32(io_.cookie,PreemptSmmuInfo+1,(uint32_t)(info>>32)) ||
-        io_.write32(io_.cookie,PreemptRestoreAddr,(uint32_t)record) ||
-        io_.write32(io_.cookie,PreemptRestoreAddr+1,(uint32_t)(record>>32)))
+    if(io_.write32(io_.cookie,regs_->ctxsw_smmu_info,(uint32_t)info) ||
+        io_.write32(io_.cookie,regs_->ctxsw_smmu_info+1,(uint32_t)(info>>32)) ||
+        io_.write32(io_.cookie,regs_->ctxsw_restore_addr,(uint32_t)record) ||
+        io_.write32(io_.cookie,regs_->ctxsw_restore_addr+1,(uint32_t)(record>>32)))
         {stats_.faulted++;closeEvent(3);releaseKeepalive();return false;}
     if(io_.barrier(io_.cookie)) {stats_.faulted++;closeEvent(3);releaseKeepalive();return false;}
     const uint32_t cntl=CntlStop|CntlLevel1|CntlSkipSaveRestore|(uses_gmem?CntlUsesGmem:0);
-    if(io_.write32(io_.cookie,PreemptCntl,cntl)) {stats_.faulted++;closeEvent(3);releaseKeepalive();return false;}
+    if(io_.write32(io_.cookie,regs_->ctxsw_cntl,cntl)) {stats_.faulted++;closeEvent(3);releaseKeepalive();return false;}
     event_[6]=readCntl();
     next_=ring;armed_=true;
     trigger_us_=now_us_?now_us_(clock_cookie_):0;
@@ -190,9 +184,9 @@ bool NativeAdrenoPreempt::idleStuck(uint32_t *hw_wptr) const
 {
     if(!attached_ || !armed_ || !hw_wptr)return false;
     uint32_t cntl=0,status=0,rptr=0,wptr=0;
-    if(io_.read32(io_.cookie,PreemptCntl,&cntl) || !(cntl&CntlStop))return false;
-    if(io_.read32(io_.cookie,RegRbbmStatus,&status) || (status&~1u))return false;
-    if(io_.read32(io_.cookie,RegCpRbRptr,&rptr) || io_.read32(io_.cookie,RegCpRbWptr,&wptr))return false;
+    if(io_.read32(io_.cookie,regs_->ctxsw_cntl,&cntl) || !(cntl&CntlStop))return false;
+    if(io_.read32(io_.cookie,regs_->rbbm_status,&status) || (status&~1u))return false;
+    if(io_.read32(io_.cookie,regs_->cp_rb_rptr,&rptr) || io_.read32(io_.cookie,regs_->cp_rb_wptr,&wptr))return false;
     if(rptr!=wptr)return false;
     *hw_wptr=wptr;
     return true;
@@ -200,14 +194,14 @@ bool NativeAdrenoPreempt::idleStuck(uint32_t *hw_wptr) const
 uint32_t NativeAdrenoPreempt::readCntl() const
 {
     uint32_t value=0xffffffffu;
-    if(attached_ && io_.read32)(void)io_.read32(io_.cookie,PreemptCntl,&value);
+    if(attached_ && io_.read32)(void)io_.read32(io_.cookie,regs_->ctxsw_cntl,&value);
     return value;
 }
 bool NativeAdrenoPreempt::complete()
 {
     if(!attached_ || !armed_)return false;
     uint32_t cntl=0;
-    if(io_.read32(io_.cookie,PreemptCntl,&cntl)) {stats_.faulted=stats_.faulted+1;return false;}
+    if(io_.read32(io_.cookie,regs_->ctxsw_cntl,&cntl)) {stats_.faulted=stats_.faulted+1;return false;}
     if(cntl&CntlStop)return false;
     closeEvent(1);
     loaded_=next_;armed_=false;
@@ -223,7 +217,7 @@ bool NativeAdrenoPreempt::complete()
 bool NativeAdrenoPreempt::releaseKeepalive()
 {
     if(!keepalive_)return true;
-    if(io_.gmu_write32 && io_.gmu_write32(io_.gmu_cookie,GmuPreemptKeepalive,0))return false;
+    if(io_.gmu_write32 && io_.gmu_write32(io_.gmu_cookie,regs_->gmu_preempt_keepalive,0))return false;
     keepalive_=false;
     if(io_.barrier && io_.barrier(io_.cookie))return false;
     return true;

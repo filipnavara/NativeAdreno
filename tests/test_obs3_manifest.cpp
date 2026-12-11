@@ -821,7 +821,7 @@ int main()
                            fence1mem, sizeof(fence1mem), 0x128000) == kIOReturnSuccess);
         CHECK(ring1.setPreempt(0x141000, 0x143000, 0x130000) == kIOReturnSuccess);
         NativeAdrenoSubmit::PreemptSetup psetup{};
-        psetup.io = NativeAdrenoPreemptIo{&cp, cwrite, cread, cbarrier, &cp, [](void *, uint32_t, uint32_t) -> int { return 0; }};
+        psetup.io = NativeAdrenoPreemptIo{&cp, cwrite, cread, cbarrier, &cp, [](void *, uint32_t, uint32_t) -> int { return 0; }, nullptr};
         psetup.pages.record[0] = 0x140000; psetup.pages.record[1] = 0x141000;
         psetup.pages.smmu_info[0] = 0x142000; psetup.pages.smmu_info[1] = 0x143000;
         psetup.pages.record_cpu[0] = rec0; psetup.pages.record_cpu[1] = rec1;
